@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Semester Console</title>
+
+    <!-- Installable: Safari → File → Add to Dock gives a standalone Mac app window. -->
+    <link rel="manifest" href="/manifest.webmanifest">
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png">
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+    <meta name="apple-mobile-web-app-title" content="Semester Console">
+    <meta name="theme-color" content="#F4F5F9" media="(prefers-color-scheme: light)">
+    <meta name="theme-color" content="#0B0D11" media="(prefers-color-scheme: dark)">
+
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:ital,wght@0,400..700;1,400..700&family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500&display=swap">
+  </head>
+  <body class="booting">
+    <div class="gate" id="gate" hidden>
+      <form class="gate-card" id="gateform" autocomplete="on">
+        <div class="eyebrow">Semester Console</div>
+        <h1 class="gate-title">Welcome <em>back</em>.</h1>
+        <p class="gate-sub">Sign in to open your console.</p>
+        <div class="f">
+          <label for="g-email">Email</label>
+          <input class="inp" type="email" id="g-email" name="email" autocomplete="username" required>
+        </div>
+        <div class="f">
+          <label for="g-pass">Password</label>
+          <input class="inp" type="password" id="g-pass" name="password" autocomplete="current-password" required>
+        </div>
+        <p class="gate-err" id="gate-err" role="alert"></p>
+        <button class="btn pri gate-go" type="submit" id="g-go">Sign in</button>
+      </form>
+    </div>
+
+    <div class="wrap">
+      <header class="top">
+        <div class="datestack">
+          <div class="eyebrow" id="eyebrow">Semester Console</div>
+          <div class="today-date" id="hdate">—</div>
+        </div>
+        <div class="topright">
+          <span class="clock mono" id="clock"></span>
+          <span class="syncchip" id="sync" data-s="local"><span class="dot"></span><span id="synctxt">Local</span></span>
+          <button class="iconbtn" id="themebtn" title="Switch theme" aria-label="Switch theme"></button>
+        </div>
+      </header>
+
+      <nav class="tabs" role="tablist">
+        <button class="tab" role="tab" data-p="today" aria-selected="true" aria-keyshortcuts="1">Today<kbd>1</kbd></button>
+        <button class="tab" role="tab" data-p="week" aria-selected="false" aria-keyshortcuts="2">Week<kbd>2</kbd></button>
+        <button class="tab" role="tab" data-p="progress" aria-selected="false" aria-keyshortcuts="3">Progress<kbd>3</kbd></button>
+        <button class="tab" role="tab" data-p="asn" aria-selected="false" aria-keyshortcuts="4">Assignments <span class="badge" id="asnbadge" hidden>0</span><kbd>4</kbd></button>
+        <button class="tab" role="tab" data-p="ev" aria-selected="false" aria-keyshortcuts="5">Events <span class="badge" id="evbadge" hidden>0</span><kbd>5</kbd></button>
+        <button class="tab" role="tab" data-p="feed" aria-selected="false" aria-keyshortcuts="6">Feed<kbd>6</kbd></button>
+        <button class="tab" role="tab" data-p="setup" aria-selected="false" aria-keyshortcuts="7">Setup<kbd>7</kbd></button>
+      </nav>
+
+      <section class="panel" id="p-today"></section>
+      <section class="panel" id="p-week" hidden></section>
+      <section class="panel" id="p-progress" hidden></section>
+      <section class="panel" id="p-asn" hidden></section>
+      <section class="panel" id="p-ev" hidden></section>
+      <section class="panel" id="p-feed" hidden></section>
+      <section class="panel" id="p-setup" hidden></section>
+
+      <p class="foot" id="foot"></p>
+    </div>
+
+    <div class="scrim" id="scrim" hidden></div>
+    <div class="toast" id="toast"></div>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
