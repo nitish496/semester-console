@@ -11,7 +11,7 @@
  *        GEMINI_API_KEY  your key from aistudio.google.com
  *        CONSOLE_KEY     the connection key from the console (Setup → Gmail scanner)
  *      Optional:
- *        GEMINI_MODEL    default gemini-2.5-flash
+ *        GEMINI_MODEL    optional; otherwise the newest Flash model is used
  *        GMAIL_QUERY     default below
  *   2. Run `setup` once (it asks for Gmail permission and adds the hourly trigger).
  *   3. Run `scanNow` to test; View → Executions shows what it did.
@@ -47,7 +47,9 @@ function scanNow() {
   const geminiKey = found.gemini, consoleKey = found.console;
   if (!consoleKey) throw new Error("No console key found. Add a script property CONSOLE_KEY with the sc_… key from the console.");
   if (!geminiKey) throw new Error("No Gemini key found. Add a script property GEMINI_API_KEY with your key from aistudio.google.com/apikey.");
-  const model = props.getProperty("GEMINI_MODEL") || "gemini-2.5-flash";
+  // tried in order; a model Google has retired (404) falls through to the next
+  const models = [props.getProperty("GEMINI_MODEL"), "gemini-flash-latest", "gemini-3.8-flash", "gemini-2.5-flash"]
+    .filter((m, i, a) => m && a.indexOf(m) === i);
   const query = props.getProperty("GMAIL_QUERY") || DEFAULT_QUERY;
 
   const threads = GmailApp.search(query, 0, MAX_THREADS);
@@ -70,7 +72,7 @@ function scanNow() {
     const batch = mails.slice(i, i + PER_CALL);
     let items;
     try {
-      items = extract_(batch, geminiKey, model);
+      items = extractAny_(batch, geminiKey, models);
     } catch (e) {
       Logger.log("Gemini failed, will retry next hour: " + e.message);
       break;                                   // leave the rest unlabelled so they are retried
@@ -95,6 +97,15 @@ function scanNow() {
     scanned += batch.length;
   }
   Logger.log("Scanned " + scanned + " emails, " + added + " new suggestions.");
+}
+
+function extractAny_(batch, key, models) {
+  let last;
+  for (const m of models) {
+    try { return extract_(batch, key, m); }
+    catch (e) { last = e; if (!/HTTP 404/.test(e.message)) throw e; }
+  }
+  throw last;
 }
 
 function extract_(batch, key, model) {
