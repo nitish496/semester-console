@@ -43,6 +43,7 @@ const DEFAULTS = {
   log: {},          // "YYYY-MM-DD": {focus:"CODE", pinned:bool, studied:["CODE"]}
   dismissedSuggestionIds: [],  // ids of inbox-derived event suggestions the user deleted — never resurrect them
   attendance: {base:{}, marks:{}},   // see PARTS.att
+  reviews: {},      // see PARTS.review
   dsaDay: 1,        // sprint days COMPLETED. Self-paced, so it is a counter, never derived from the date
   theme: "auto",
   updatedAt: 0
@@ -93,6 +94,7 @@ function migrate(raw){
     base: at.base && typeof at.base === "object" ? at.base : {},
     marks: at.marks && typeof at.marks === "object" ? at.marks : {}
   };
+  st.reviews = st.reviews && typeof st.reviews === "object" && !Array.isArray(st.reviews) ? st.reviews : {};
   st.dsaDay = Math.max(0, Math.min(91, +st.dsaDay || 0));
   // one-time bump: anyone still on the old shipped default wake time (or who never had the
   // field at all) picks up the new real wake time — but a wake time he deliberately changed
@@ -3126,6 +3128,8 @@ const GMAIL_INBOX_ITEMS = [];
           .map(tile).join("") + '</div>';
   };
 
+  M.rows = function(){ return compute(); };
+
   /* one line for Today, "" when nothing needs attention */
   M.alert = function(){
     const rows = compute().filter(r => r.pct != null);
@@ -3266,6 +3270,242 @@ const GMAIL_INBOX_ITEMS = [];
 })();
 
 
+/* ==================== modules: weekly review ==================== */
+/* ============================================================================
+   PARTS.review — the Sunday recap. A card on Today from Saturday evening
+   until the week is closed (or skipped), at the latest the Wednesday after.
+   The finished reviews are listed on the Progress tab.
+
+   It answers three things at a glance — what got done, what slipped, what is
+   coming — then asks three short questions. The "one thing for next week"
+   answer rides along on Today for the whole following week.
+
+   State (synced):  S.reviews { "YYYY-MM-DD" (the Monday): {well, not, next,
+                    closed: timestamp | 0, skipped: bool, stats: {...}} }
+   Stats are snapshotted when the week is closed, so a past review never
+   changes after the fact.
+   ============================================================================ */
+(function(){
+  const P = (window.PARTS = window.PARTS || {});
+  const M = (P.review = {});
+
+  function R(){
+    if(!S.reviews || typeof S.reviews !== "object") S.reviews = {};
+    return S.reviews;
+  }
+  function LOG(k){ const l = S.log && S.log[k]; return l && typeof l === "object" ? l : {}; }
+
+  /* which week is up for review right now, or null */
+  function dueWeek(now){
+    now = now || new Date();
+    const dow = now.getDay(), mins = now.getHours()*60 + now.getMinutes();
+    let mon;
+    if(dow === 0 || (dow === 6 && mins >= 18*60)) mon = mondayOf(now);            // this week, from Sat evening
+    else if(dow >= 1 && dow <= 3) mon = addDays(mondayOf(now), -7);               // last week, until Wednesday
+    else return null;
+    const r = R()[key(mon)];
+    if(r && (r.closed || r.skipped)) return null;
+    return mon;
+  }
+
+  function weekLabel(mon){
+    const sun = addDays(mon, 6), m3 = d => MONS[d.getMonth()].slice(0,3);
+    return mon.getMonth() === sun.getMonth()
+      ? mon.getDate() + "–" + sun.getDate() + " " + m3(sun)
+      : mon.getDate() + " " + m3(mon) + " – " + sun.getDate() + " " + m3(sun);
+  }
+
+  function stats(mon){
+    const days = []; for(let i = 0; i < 7; i++) days.push(addDays(mon, i));
+    const keys = days.map(key), inWeek = {}; keys.forEach(k => inWeek[k] = true);
+    const t0 = mon.getTime(), t1 = addDays(mon, 7).getTime();
+    const logs = keys.map(LOG);
+
+    const tasks = (S.tasks || []).filter(t => t && inWeek[t.date]);
+    const asnDone = (S.assignments || []).filter(a => a && a.status === "done" && a.doneAt >= t0 && a.doneAt < t1);
+    const now = new Date();
+    const overdue = (S.assignments || []).filter(a => a && a.status !== "done" && a.due && new Date(a.due) < now);
+
+    const perCourse = {};
+    logs.forEach(l => (Array.isArray(l.studied) ? l.studied : []).forEach(c => { if(c) perCourse[c] = (perCourse[c] || 0) + 1; }));
+    const untouched = (S.courses || []).map(c => c.code).filter(c => !perCourse[c]);
+
+    const gymPlan = days.filter(d => { try { return !!gymOn(d); } catch(e){ return false; } }).length;
+    const water = logs.map(l => +l.water || 0).filter(v => v > 0);
+    const steps = logs.map(l => +l.steps || 0).filter(v => v > 0);
+    const avg = a => a.length ? a.reduce((x,y) => x + y, 0) / a.length : 0;
+
+    const marks = (S.attendance && S.attendance.marks) || {};
+    const missed = Object.keys(marks).filter(k => marks[k] === "A" && inWeek[k.slice(0,10)]).length;
+    let below = [];
+    try { below = P.att.rows().filter(r => r.state === "crit").map(r => r.c + (r.t === "lab" ? " lab" : "")); } catch(e){}
+
+    return {
+      tasks: tasks.filter(t => t.done).length, tasksN: tasks.length,
+      asn: asnDone.map(a => a.title).slice(0, 5), overdue: overdue.length,
+      study: logs.filter(l => Array.isArray(l.studied) && l.studied.length).length,
+      untouched: untouched,
+      gym: logs.filter(l => l.gym === true).length, gymN: gymPlan,
+      read: logs.filter(l => l.read === true).length,
+      dsa: logs.filter(l => l.dsa === true).length, sprint: +S.dsaDay || 0,
+      water: Math.round(avg(water) * 10) / 10, steps: Math.round(avg(steps)),
+      missed: missed, below: below
+    };
+  }
+
+  /* deadlines and events in the 7 days after the review week */
+  function ahead(mon){
+    const a = addDays(mon, 7), b = addDays(mon, 14), out = [];
+    (S.events || []).forEach(e => {
+      const d = new Date(e && e.when); if(isNaN(d.getTime()) || d < a || d >= b) return;
+      out.push({d:d, t:e.title});
+    });
+    (S.assignments || []).forEach(x => {
+      if(!x || x.status === "done" || !x.due) return;
+      const d = new Date(x.due); if(isNaN(d.getTime()) || d < a || d >= b) return;
+      out.push({d:d, t:x.title + " due"});
+    });
+    return out.sort((x,y) => x.d - y.d).slice(0, 5);
+  }
+
+  function tiles(s){
+    const t = (k, v, sub, good) => '<div class="rv-s'+(good ? ' good' : '')+'"><div class="k">'+k+'</div>'
+      + '<div class="v">'+v+'</div>'+(sub ? '<div class="s">'+sub+'</div>' : '')+'</div>';
+    return '<div class="rv-grid">'
+      + t("Tasks", s.tasks + "<small>/" + s.tasksN + "</small>", s.tasksN ? Math.round(100*s.tasks/s.tasksN) + "% done" : "none dated", s.tasksN && s.tasks === s.tasksN)
+      + t("Study", s.study + "<small>/7</small>", "days", s.study >= 5)
+      + t("Gym", s.gym + "<small>/" + s.gymN + "</small>", "sessions", s.gymN && s.gym >= s.gymN)
+      + t("Read", s.read + "<small>/7</small>", "days", s.read >= 5)
+      + t("DSA", s.dsa + "<small>/7</small>", "days &middot; sprint " + s.sprint + "/91", s.dsa >= 5)
+      + t("Water", s.water ? s.water + "<small>L</small>" : "&mdash;", "daily average", s.water >= (+S.settings.waterTargetL || 3))
+      + t("Steps", s.steps ? (s.steps/1000).toFixed(1) + "<small>k</small>" : "&mdash;", "daily average", s.steps >= (+S.settings.stepsTarget || 10000))
+      + t("Missed", s.missed + "<small> class" + (s.missed === 1 ? "" : "es") + "</small>", "marked absent", s.missed === 0)
+      + '</div>';
+  }
+
+  function notes(s, mon, live){
+    const li = [];
+    if(s.asn.length) li.push('<li class="ok">Finished: '+esc(s.asn.join(", "))+'</li>');
+    if(s.untouched.length) li.push('<li class="warn">Not studied at all: '+esc(s.untouched.map(cshort).join(", "))+'</li>');
+    if(s.overdue) li.push('<li class="crit">'+s.overdue+' assignment'+(s.overdue === 1 ? " is" : "s are")+' overdue</li>');
+    if(s.below.length) li.push('<li class="crit">Below 75% attendance: '+esc(s.below.map(c => cshort(c.split(" ")[0]) + (/ lab$/.test(c) ? " lab" : "")).join(", "))+'</li>');
+    if(live){
+      const up = ahead(mon);
+      if(up.length) li.push('<li>Coming up: '+up.map(x => esc(x.t)+' <span class="rv-d">'+DAYS3[x.d.getDay()]+' '+x.d.getDate()+'</span>').join(" &middot; ")+'</li>');
+    }
+    return li.length ? '<ul class="rv-notes">'+li.join("")+'</ul>' : '';
+  }
+
+  const Q = [["well", "What went well?"], ["not", "What didn't?"], ["next", "One thing to do next week"]];
+
+  /* the Today card, "" when no review is due */
+  M.card = function(){
+    const mon = dueWeek(); if(!mon) return "";
+    const wk = key(mon), r = R()[wk] || {}, s = stats(mon);
+    return '<div class="card rv"><div class="card-h"><span class="card-t">Weekly review &middot; '+weekLabel(mon)+'</span>'
+      + '<button class="ghost" data-act="rvskip" data-w="'+wk+'">Skip</button></div>'
+      + '<div class="rv-b">' + tiles(s) + notes(s, mon, true)
+      + '<div class="rv-q">' + Q.map(q =>
+          '<label><span>'+q[1]+'</span><textarea class="inp rv-in" rows="2" maxlength="500" data-w="'+wk+'" data-f="'+q[0]+'"'
+          + (q[0] === "next" ? ' placeholder="Shows on Today all next week"' : '')+'>'+esc(r[q[0]] || "")+'</textarea></label>').join("")
+      + '</div>'
+      + '<div class="rv-f"><button class="btn pri" data-act="rvclose" data-w="'+wk+'">Close the week</button></div>'
+      + '</div></div>';
+  };
+
+  /* last week's "one thing", shown on Today through the current week */
+  M.oneThing = function(){
+    const r = R()[key(addDays(mondayOf(new Date()), -7))];
+    return r && r.closed && r.next ? '<p class="rv-one"><span>This week&rsquo;s one thing</span>'+esc(r.next)+'</p>' : "";
+  };
+
+  /* the Progress tab list */
+  M.history = function(){
+    const all = R(), wks = Object.keys(all).filter(k => all[k] && all[k].closed).sort().reverse();
+    if(!wks.length) return "";
+    return '<div class="card rv-hist"><div class="card-h"><span class="card-t">Weekly reviews</span>'
+      + '<span class="card-t">'+wks.length+'</span></div>'
+      + wks.slice(0, 12).map(function(k){
+          const r = all[k], mon = fromKey(k);
+          return '<details class="rv-h"><summary><b>'+weekLabel(mon)+'</b>'
+            + (r.next ? '<span>'+esc(r.next)+'</span>' : '')+'</summary>'
+            + '<div class="rv-b">' + (r.stats ? tiles(r.stats) + notes(r.stats, mon, false) : '')
+            + Q.filter(q => r[q[0]]).map(q => '<p class="rv-a"><span>'+q[1]+'</span>'+esc(r[q[0]])+'</p>').join("")
+            + '</div></details>';
+        }).join("")
+      + '</div>';
+  };
+
+  function keep(el){
+    const wk = el.dataset.w, f = el.dataset.f;
+    const r = R()[wk] || (R()[wk] = {well:"", not:"", next:"", closed:0});
+    if(r[f] === el.value.trim()) return;
+    r[f] = el.value.trim();
+    save();
+  }
+  document.addEventListener("change", function(ev){
+    if(ev.target.classList && ev.target.classList.contains("rv-in")) keep(ev.target);
+  });
+
+  M.actions = {
+    rvclose: function(el){
+      const wk = el.dataset.w;
+      $$('.rv-in[data-w="'+wk+'"]').forEach(keep);
+      const r = R()[wk] || (R()[wk] = {well:"", not:"", next:""});
+      r.stats = stats(fromKey(wk));
+      r.closed = Date.now();
+      save(); render();
+      toast("Week closed" + (r.next ? " · your one thing is on Today" : ""));
+    },
+    rvskip: function(el){
+      const wk = el.dataset.w;
+      const r = R()[wk] || (R()[wk] = {well:"", not:"", next:""});
+      r.skipped = true;
+      save(); render();
+      toast("Review skipped");
+    }
+  };
+
+  M.css = `
+.rv{margin-bottom:22px}
+.rv-b{padding:18px 20px;display:flex;flex-direction:column;gap:16px}
+.rv-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+.rv-s{padding:12px 14px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--surface-2)}
+.rv-s .k{font-size:10.5px;font-weight:650;letter-spacing:.07em;text-transform:uppercase;color:var(--ink-3)}
+.rv-s .v{font-family:var(--font-display);font-size:28px;line-height:1.1;margin-top:4px}
+.rv-s .v small{font-family:inherit;font-size:15px;color:var(--ink-3)}
+.rv-s .s{font-size:11.5px;color:var(--ink-3);margin-top:2px}
+.rv-s.good .v{color:var(--ok)}
+.rv-notes{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:6px;font-size:13px;color:var(--ink-2)}
+.rv-notes li{padding-left:14px;position:relative;line-height:1.45}
+.rv-notes li::before{content:"";position:absolute;left:0;top:.55em;width:6px;height:6px;border-radius:50%;background:var(--ink-3)}
+.rv-notes li.ok::before{background:var(--ok)}
+.rv-notes li.warn::before{background:var(--warn)}
+.rv-notes li.crit::before{background:var(--crit)}
+.rv-d{font-family:"JetBrains Mono",monospace;font-size:11px;color:var(--ink-3)}
+.rv-q{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.rv-q label{display:flex;flex-direction:column;gap:6px;font-size:12px;font-weight:600;color:var(--ink-2)}
+.rv-q textarea{resize:vertical;min-height:62px;font:inherit;font-weight:400;font-size:13.5px}
+.rv-f{display:flex;justify-content:flex-end}
+.rv-one{margin:14px 0 0;padding:10px 14px;border-radius:var(--r-sm);background:var(--accent-tint);color:var(--ink);font-size:14px;line-height:1.45}
+.rv-one span{display:block;font-size:10.5px;font-weight:650;letter-spacing:.07em;text-transform:uppercase;color:var(--accent);margin-bottom:2px}
+.rv-hist{margin-top:22px}
+.rv-h{border-top:1px solid var(--line)}
+.rv-h:first-of-type{border-top:0}
+.rv-h summary{display:flex;gap:12px;align-items:baseline;padding:14px 20px;cursor:pointer;list-style:none;font-size:13.5px}
+.rv-h summary::-webkit-details-marker{display:none}
+.rv-h summary span{color:var(--ink-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.rv-h summary:hover{background:var(--surface-2)}
+.rv-a{margin:0;font-size:13.5px;line-height:1.5}
+.rv-a span{display:block;font-size:11px;font-weight:650;color:var(--ink-3);margin-bottom:2px}
+@media (max-width:760px){
+  .rv-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .rv-q{grid-template-columns:1fr}
+}
+`;
+})();
+
+
 /* ============================ view state ============================ */
 let PANEL = "today";
 let weekAnchor = null;   // Monday of the shown week
@@ -3363,11 +3603,13 @@ function renderToday(){
   alert += window.PARTS.att.alert();
 
   $("#p-today").innerHTML =
-    window.PARTS.pulse.render()
+    window.PARTS.review.card()
+    + window.PARTS.pulse.render()
     + window.PARTS.progress.teaser()
     + '<div class="glance">'
     + '<p class="lead">'+b.lead+'</p>'
     + '<p class="leadsub">'+esc(b.sub)+'</p>'
+    + window.PARTS.review.oneThing()
     + '<div class="facts">' + facts.map(x=>
         '<div class="fact"><div class="k">'+esc(x.k)+'</div><div class="v '+x.c+'">'+esc(x.v)+'</div><div class="s">'+esc(x.s)+'</div></div>'
       ).join("") + '</div>'
@@ -3869,7 +4111,7 @@ function render(){
   if(PANEL === "today") renderToday();
   if(PANEL === "week")  renderWeek();
   if(PANEL === "att")   $("#p-att").innerHTML = window.PARTS.att.render();
-  if(PANEL === "progress") $("#p-progress").innerHTML = window.PARTS.progress.render();
+  if(PANEL === "progress") $("#p-progress").innerHTML = window.PARTS.progress.render() + window.PARTS.review.history();
   if(PANEL === "asn")   renderAsn();
   if(PANEL === "ev")    $("#p-ev").innerHTML = window.PARTS.events.render();
   if(PANEL === "feed")  $("#p-feed").innerHTML = window.PARTS.feed.render();
@@ -4019,7 +4261,7 @@ document.addEventListener("click", function(ev){
   if(act === "addtask"){ addTask(); return; }
   if(act === "task"){
     const li = el.closest("li"); const t = S.tasks.find(x=>x.id===li.dataset.id);
-    if(t){ t.done = !t.done; save(); render(); } return;
+    if(t){ t.done = !t.done; t.doneAt = t.done ? Date.now() : 0; save(); render(); } return;
   }
   if(act === "deltask"){
     const li = el.closest("li"); S.tasks = S.tasks.filter(x=>x.id!==li.dataset.id); save(); render(); return;
@@ -4166,6 +4408,8 @@ function saveAsn(id){
   };
   if(rec.status === "done") rec.prog = 100;
   const ex = id ? S.assignments.find(x=>x.id===id) : null;
+  // when it was finished, for the weekly review
+  rec.doneAt = rec.status !== "done" ? 0 : (ex && ex.status === "done" && ex.doneAt) || Date.now();
   if(ex) Object.assign(ex, rec); else S.assignments.push(Object.assign({id:uid()}, rec));
   save(); closeModal(); go("asn"); toast(ex ? "Saved" : "Added");
 }
