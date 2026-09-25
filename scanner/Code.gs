@@ -48,7 +48,7 @@ function scanNow() {
   if (!consoleKey) throw new Error("No console key found. Add a script property CONSOLE_KEY with the sc_… key from the console.");
   if (!geminiKey) throw new Error("No Gemini key found. Add a script property GEMINI_API_KEY with your key from aistudio.google.com/apikey.");
   // tried in order; a model Google has retired (404) falls through to the next
-  const models = [props.getProperty("GEMINI_MODEL"), "gemini-flash-latest", "gemini-3.8-flash", "gemini-2.5-flash"]
+  const models = [props.getProperty("GEMINI_MODEL"), "gemini-flash-latest", "gemini-3.8-flash"]
     .filter((m, i, a) => m && a.indexOf(m) === i);
   const query = props.getProperty("GMAIL_QUERY") || DEFAULT_QUERY;
 
