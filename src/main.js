@@ -42,6 +42,7 @@ const DEFAULTS = {
   assignments: [],  // {id,title,course,due,prio,status,est,prog,notes}
   log: {},          // "YYYY-MM-DD": {focus:"CODE", pinned:bool, studied:["CODE"]}
   dismissedSuggestionIds: [],  // ids of inbox-derived event suggestions the user deleted — never resurrect them
+  attendance: {base:{}, marks:{}},   // see PARTS.att
   dsaDay: 1,        // sprint days COMPLETED. Self-paced, so it is a counter, never derived from the date
   theme: "auto",
   updatedAt: 0
@@ -87,6 +88,11 @@ function migrate(raw){
   st.events = Array.isArray(st.events)?st.events:[];
   st.log = st.log && typeof st.log==="object" ? st.log : {};
   st.dismissedSuggestionIds = Array.isArray(st.dismissedSuggestionIds) ? st.dismissedSuggestionIds : [];
+  const at = st.attendance && typeof st.attendance === "object" ? st.attendance : {};
+  st.attendance = {
+    base: at.base && typeof at.base === "object" ? at.base : {},
+    marks: at.marks && typeof at.marks === "object" ? at.marks : {}
+  };
   st.dsaDay = Math.max(0, Math.min(91, +st.dsaDay || 0));
   // one-time bump: anyone still on the old shipped default wake time (or who never had the
   // field at all) picks up the new real wake time — but a wake time he deliberately changed
@@ -2872,6 +2878,394 @@ const GMAIL_INBOX_ITEMS = [];
 })();
 
 
+/* ==================== modules: attendance ==================== */
+/* ============================================================================
+   PARTS.att — the 75% tracker. Its own tab ("Attendance"), plus an alert on
+   Today when a subject is below the line (or on it, with a class today).
+
+   Low-effort by design: you type the VTOP numbers once per subject (the
+   baseline), and from the day after that every scheduled class that has
+   ended counts as ATTENDED. You only tap the ones you missed, or mark a class
+   (or a whole day) as not held. Re-enter the VTOP numbers any time to resync.
+
+   State (synced with everything else):
+     S.attendance.base  { "CODE|theory": {att, tot, asOf:"YYYY-MM-DD"} }
+                        numbers from VTOP, counting classes up to and
+                        including asOf.
+     S.attendance.marks { "YYYY-MM-DD|CODE|theory|HH:MM": "A" (absent) | "X" (not held),
+                          "YYYY-MM-DD|*": "X" (no classes that whole day) }
+
+   Counting rules:
+     · A lab is weighted by its slot count ("L9+L10" = 2), like VTOP's hours.
+     · Days with an all-day event titled "no classes", "holiday", "break" or
+       "exams begin" are skipped, including a "(28 Sep – 5 Oct)" range in the
+       title. Any other day can be switched off by hand.
+     · The semester end is the event titled "Last instructional day".
+   ============================================================================ */
+(function(){
+  const P = (window.PARTS = window.PARTS || {});
+  const M = (P.att = {});
+  const MIN = 0.75;
+  const OFF_RE = /no class|holiday|\bbreak\b|exams? begin/i;
+  const MON3 = ["jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"];
+
+  let DAY = null;   // the day shown in the "mark a day" card; null = today
+
+  function A(){
+    if(!S.attendance || typeof S.attendance !== "object") S.attendance = {base:{}, marks:{}};
+    return S.attendance;
+  }
+  const typ = x => x && x.t === "lab" ? "lab" : "theory";
+  const skey = x => x.c + "|" + typ(x);
+  const weight = x => typ(x) === "lab" ? Math.max(1, String(x.slot || "").split("+").length) : 1;
+  const mkey = (dk, x) => dk + "|" + skey(x) + "|" + x.s;
+
+  /* every subject in the timetable: one entry per course + type */
+  function subjects(){
+    const seen = {}, out = [];
+    (S.timetable || []).forEach(function(x){
+      const k = skey(x);
+      if(seen[k]) return;
+      seen[k] = true;
+      out.push({k:k, c:x.c, t:typ(x)});
+    });
+    return out.sort((a,b)=> a.c === b.c ? (a.t === "theory" ? -1 : 1) : a.c < b.c ? -1 : 1);
+  }
+
+  /* "YYYY-MM-DD" -> reason string when no classes are held that day, else "" */
+  function offDays(){
+    const off = {};
+    (S.events || []).forEach(function(e){
+      if(!e || !e.allDay || !OFF_RE.test(e.title || "")) return;
+      const d0 = new Date(e.when); if(isNaN(d0.getTime())) return;
+      let d1 = d0;
+      const m = /\((\d{1,2})(?:\s+([A-Za-z]{3})[a-z]*)?\s*[–—-]\s*(\d{1,2})\s+([A-Za-z]{3})/.exec(e.title);
+      if(m){
+        const mi = MON3.indexOf(m[4].toLowerCase());
+        if(mi >= 0){
+          d1 = new Date(d0.getFullYear(), mi, +m[3]);
+          if(d1 < startOfDay(d0)) d1 = new Date(d0.getFullYear()+1, mi, +m[3]);
+          if(daysBetween(d0, d1) > 30) d1 = d0;   // a misparse must never wipe a month
+        }
+      }
+      for(let d = startOfDay(d0); d <= d1; d = addDays(d, 1)) off[key(d)] = e.title;
+    });
+    const marks = A().marks;
+    Object.keys(marks).forEach(function(k){
+      if(/\|\*$/.test(k) && marks[k] === "X") off[k.slice(0, 10)] = "Marked as no classes";
+    });
+    return off;
+  }
+
+  /* the last day classes run: "Last instructional day", or for labs the day
+     before "Lab FAT begins" when that comes first */
+  function lastDay(t){
+    const find = re => {
+      const e = (S.events || []).find(x => x && re.test(x.title || ""));
+      const d = e ? new Date(e.when) : null;
+      return d && !isNaN(d.getTime()) ? startOfDay(d) : null;
+    };
+    const end = find(/last instructional day/i);
+    const lf = t === "lab" ? find(/lab fat/i) : null;
+    if(lf && (!end || lf <= end)) return addDays(lf, -1);
+    return end;
+  }
+
+  /* the numbers for every subject that has a baseline */
+  function compute(now){
+    now = now || new Date();
+    const at = A(), off = offDays();
+    const today = startOfDay(now), nowMin = now.getHours()*60 + now.getMinutes();
+    return subjects().map(function(sub){
+      const end = lastDay(sub.t);
+      const b = at.base[sub.k];
+      const r = {k:sub.k, c:sub.c, t:sub.t, has:!!b, att:0, tot:0, w:1, left:0, missed:0};
+      const slots = (S.timetable || []).filter(x => skey(x) === sub.k);
+      r.w = slots.length ? weight(slots[0]) : 1;
+      if(!b) return r;
+      r.att = +b.att || 0; r.tot = +b.tot || 0; r.asOf = b.asOf;
+      // counted: after the baseline day, up to classes that have already ended
+      for(let d = addDays(fromKey(b.asOf), 1); d <= today; d = addDays(d, 1)){
+        const dk = key(d);
+        if(off[dk]) continue;
+        slots.forEach(function(x){
+          if(x.d !== d.getDay()) return;
+          if(dk === key(today) && m2n(x.e) > nowMin) return;
+          const m = at.marks[mkey(dk, x)];
+          if(m === "X") return;
+          const w = weight(x);
+          r.tot += w;
+          if(m === "A") r.missed += w; else r.att += w;
+        });
+      }
+      // still to come, until the last instructional day
+      if(end){
+        for(let d = today; d <= end; d = addDays(d, 1)){
+          const dk = key(d);
+          if(off[dk]) continue;
+          slots.forEach(function(x){
+            if(x.d !== d.getDay()) return;
+            if(dk === key(today) && m2n(x.e) <= nowMin) return;
+            if(at.marks[mkey(dk, x)] === "X") return;
+            r.left += weight(x);
+          });
+        }
+      }
+      r.pct = r.tot ? r.att / r.tot : null;
+      r.skip = r.tot ? Math.max(0, Math.floor((r.att / MIN - r.tot) / r.w + 1e-9)) : 0;
+      r.need = r.tot ? Math.max(0, Math.ceil(((MIN * r.tot - r.att) / (1 - MIN)) / r.w - 1e-9)) : 0;
+      r.spare = end ? Math.floor((r.att + r.left - MIN * (r.tot + r.left)) / r.w + 1e-9) : null;
+      r.state = r.pct == null ? "none" : r.pct < MIN ? "crit" : r.skip === 0 ? "warn" : "ok";
+      return r;
+    });
+  }
+
+  const pctTxt = p => p == null ? "—" : (Math.floor(p * 1000) / 10).toString() + "%";
+  const unit = (r, n) => n + " " + (r.t === "lab" ? (n === 1 ? "lab" : "labs") : (n === 1 ? "class" : "classes"));
+  const label = r => cshort(r.c) + (r.t === "lab" ? " lab" : "");
+  const codePill = (r, cls) => cshort(r.c) === r.c ? "" : '<span class="pill '+cls+'">'+esc(r.c)+'</span>';
+
+  function verdict(r){
+    if(r.state === "none") return "No classes counted yet";
+    if(r.state === "crit") return "Attend the next " + unit(r, r.need) + " to get back to 75%";
+    if(r.state === "warn") return "On the line — don't skip the next one";
+    return "You can skip " + unit(r, r.skip) + " and stay above 75%";
+  }
+
+  /* ------------------------------------------------------------------ render */
+
+  function tile(r){
+    if(!r.has){
+      return '<div class="at-tile none"><div class="at-top"><span class="at-name">'+esc(label(r))+'</span>'
+        + codePill(r, "")+'</div>'
+        + '<p class="at-v">Add your VTOP numbers to start tracking.</p>'
+        + '<button class="ghost" data-act="attedit" data-s="'+esc(r.k)+'">Add from VTOP</button></div>';
+    }
+    const p = r.pct == null ? 0 : Math.round(r.pct * 100);
+    const future = r.spare == null ? "" : r.left
+      ? '<p class="at-f">'+unit(r, Math.round(r.left / r.w))+' left this semester &middot; '
+        + (r.spare >= 0 ? 'you can miss '+r.spare+' of them' : 'even attending all ends at '+pctTxt((r.att + r.left)/(r.tot + r.left)))+'</p>'
+      : '<p class="at-f">No classes left this semester</p>';
+    return '<div class="at-tile '+r.state+'">'
+      + '<div class="at-top"><span class="at-name">'+esc(label(r))+'</span>'
+        + codePill(r, r.state === "none" ? "" : r.state)+'</div>'
+      + '<div class="at-big"><span class="at-pct">'+pctTxt(r.pct)+'</span>'
+        + '<span class="at-frac">'+r.att+' / '+r.tot+'</span></div>'
+      + '<div class="at-bar" style="--p:'+p+'%"><i></i><b title="75%"></b></div>'
+      + '<p class="at-v">'+esc(verdict(r))+'</p>'
+      + future
+      + '<button class="ghost" data-act="attedit" data-s="'+esc(r.k)+'">Update from VTOP</button>'
+      + '</div>';
+  }
+
+  function dayCard(rows){
+    const today = startOfDay(new Date());
+    const d = DAY ? fromKey(DAY) : today;
+    const dk = key(d), off = offDays(), at = A();
+    const nowMin = new Date().getHours()*60 + new Date().getMinutes();
+    const base = {}; rows.forEach(r => { if(r.has) base[r.k] = r.asOf; });
+    const cls = classesOn(d);
+    const isToday = dk === key(today);
+    const title = isToday ? "Today" : DAYS[d.getDay()] + ", " + d.getDate() + " " + MONS[d.getMonth()].slice(0,3);
+    const handOff = at.marks[dk + "|*"] === "X";
+
+    let body;
+    if(!cls.length) body = '<div class="empty">No classes on '+(isToday ? "today" : DAYS[d.getDay()])+'.</div>';
+    else if(off[dk] && !handOff) body = '<div class="empty">No classes counted: '+esc(off[dk])+'</div>';
+    else if(handOff) body = '<div class="empty">Marked as a day with no classes.</div>';
+    else body = '<div class="at-list">' + cls.map(function(x){
+      const k = skey(x), m = at.marks[mkey(dk, x)] || "";
+      const before = !base[k] || dk <= base[k];
+      const later = isToday && m2n(x.e) > nowMin;
+      const seg = [["", "Present"], ["A", "Absent"], ["X", "Not held"]].map(o =>
+        '<button data-act="attmark" data-k="'+esc(mkey(dk, x))+'" data-v="'+o[0]+'" aria-pressed="'+(m === o[0])+'"'
+        + (before ? ' disabled' : '')+'>'+o[1]+'</button>').join("");
+      return '<div class="at-row'+(m === "A" ? " abs" : m === "X" ? " nh" : "")+'">'
+        + '<div class="at-when">'+h12(m2n(x.s))+'</div>'
+        + '<div class="at-what"><b>'+esc(label({c:x.c, t:typ(x)}))+'</b>'
+          + '<span>'+esc(x.slot || "")+(later ? ' &middot; later today' : '')
+          + (before ? ' &middot; '+(base[k] ? 'already in your VTOP numbers' : 'no VTOP numbers yet') : '')+'</span></div>'
+        + '<div class="seg at-seg">'+seg+'</div></div>';
+    }).join("") + '</div>';
+
+    const canBack = daysBetween(d, today) < 60;
+    return '<div class="card at-day"><div class="card-h"><span class="card-t">Mark a day &middot; '+esc(title)+'</span>'
+      + '<div class="at-nav">'
+        + '<button class="ghost" data-act="attday" data-n="-1"'+(canBack ? '' : ' disabled')+' aria-label="Previous day">&larr;</button>'
+        + (isToday ? '' : '<button class="ghost" data-act="attday" data-n="0">Today</button>')
+        + '<button class="ghost" data-act="attday" data-n="1"'+(isToday ? ' disabled' : '')+' aria-label="Next day">&rarr;</button>'
+      + '</div></div>'
+      + body
+      + (cls.length && (!off[dk] || handOff)
+          ? '<div class="at-foot"><button class="ghost" data-act="attoff" data-k="'+dk+'">'
+            + (handOff ? 'Classes were held this day' : 'No classes this day')+'</button>'
+            + '<span>Every class counts as present unless you tap otherwise.</span></div>'
+          : '')
+      + '</div>';
+  }
+
+  M.render = function(){
+    const rows = compute();
+    if(!rows.length){
+      return '<div class="card"><div class="empty">Attendance needs your timetable. Restore a backup that has it in Setup.</div></div>';
+    }
+    const tracked = rows.filter(r => r.pct != null);
+    const low = tracked.filter(r => r.state === "crit").length;
+    const edge = tracked.filter(r => r.state === "warn").length;
+    const worst = tracked.slice().sort((a,b) => a.pct - b.pct)[0];
+    const lead = !tracked.length ? "Add your VTOP numbers below to start."
+      : low ? low + (low === 1 ? " subject is" : " subjects are") + " below 75%."
+      : edge ? "All above 75% &mdash; " + edge + " right on the line."
+      : "All above 75%. You have room.";
+    return '<div class="at-head"><h2 class="at-lead">'+lead+'</h2>'
+      + (worst ? '<p class="at-sub">Lowest: '+esc(label(worst))+' at '+pctTxt(worst.pct)+'</p>' : '')
+      + '</div>'
+      + dayCard(rows)
+      + '<div class="at-grid">' + rows.slice()
+          .sort((a,b) => (a.pct == null) - (b.pct == null) || (a.pct || 0) - (b.pct || 0))
+          .map(tile).join("") + '</div>';
+  };
+
+  /* one line for Today, "" when nothing needs attention */
+  M.alert = function(){
+    const rows = compute().filter(r => r.pct != null);
+    const low = rows.filter(r => r.state === "crit").sort((a,b) => a.pct - b.pct);
+    if(low.length){
+      return '<div class="alert crit"><b>Attendance below 75%</b> &middot; '
+        + esc(low.slice(0,2).map(r => label(r)+" "+pctTxt(r.pct)).join(", ")) + (low.length > 2 ? " and more" : "")
+        + '<button data-go="att">Open attendance</button></div>';
+    }
+    const dow = new Date().getDay();
+    const todays = {}; (S.timetable || []).forEach(x => { if(x.d === dow) todays[skey(x)] = true; });
+    const edge = rows.filter(r => r.state === "warn" && todays[r.k]);
+    if(edge.length){
+      return '<div class="alert warn"><b>No skips left</b> &middot; '
+        + esc(edge.map(label).join(", ")) + ' today'
+        + '<button data-go="att">Open attendance</button></div>';
+    }
+    return "";
+  };
+
+  function openEdit(k){
+    const sub = subjects().find(x => x.k === k); if(!sub) return;
+    const b = A().base[k];
+    $("#scrim").innerHTML = '<div class="modal" role="dialog" aria-modal="true" aria-label="Attendance from VTOP">'
+      + '<div class="modal-h"><h2>'+esc(label(sub))+'</h2>'
+        + '<button class="iconbtn" data-act="closemodal" aria-label="Close">'+IC.x+'</button></div>'
+      + '<div class="modal-b">'
+        + '<div class="f2">'
+          + '<div class="f"><label for="at-att">Attended</label>'
+            + '<input class="inp" type="number" min="0" inputmode="numeric" id="at-att" value="'+(b ? b.att : "")+'"></div>'
+          + '<div class="f"><label for="at-tot">Total classes</label>'
+            + '<input class="inp" type="number" min="0" inputmode="numeric" id="at-tot" value="'+(b ? b.tot : "")+'"></div>'
+        + '</div>'
+        + '<div class="f"><label for="at-asof">These numbers include classes up to</label>'
+          + '<input class="inp" type="date" id="at-asof" value="'+esc(b ? b.asOf : key(new Date()))+'" max="'+key(new Date())+'"></div>'
+        + '<p class="evhint">Copy both numbers from VTOP &rarr; Attendance for '+esc(sub.c)+' ('+sub.t+'). '
+          + 'After that day, each class counts as attended unless you mark it.</p>'
+        + '<p class="evhint at-err" id="at-err" hidden></p>'
+      + '</div>'
+      + '<div class="modal-f">'
+        + (b ? '<button class="btn danger" id="at-del" style="margin-right:auto">Stop tracking</button>' : '')
+        + '<button class="btn" data-act="closemodal">Cancel</button>'
+        + '<button class="btn pri" id="at-go">Save</button>'
+      + '</div></div>';
+    $("#scrim").hidden = false;
+    setTimeout(() => { const t = $("#at-att"); if(t) t.focus(); }, 30);
+
+    $("#at-go").onclick = function(){
+      const att = Math.round(+$("#at-att").value), tot = Math.round(+$("#at-tot").value), asOf = $("#at-asof").value;
+      const err = $("#at-err");
+      const bad = $("#at-att").value === "" || $("#at-tot").value === "" ? "Enter both numbers."
+        : att < 0 || tot < 0 ? "Numbers can't be negative."
+        : att > tot ? "Attended can't be more than the total."
+        : !/^\d{4}-\d{2}-\d{2}$/.test(asOf) || asOf > key(new Date()) ? "Pick a date that isn't in the future."
+        : "";
+      if(bad){ err.textContent = bad; err.hidden = false; return; }
+      A().base[k] = {att:att, tot:tot, asOf:asOf};
+      save(); closeModal(); render();
+      toast(label(sub) + " set to " + att + " / " + tot);
+    };
+    const del = $("#at-del");
+    if(del) del.onclick = function(){
+      delete A().base[k];
+      save(); closeModal(); render();
+      toast("Stopped tracking " + label(sub));
+    };
+  }
+
+  M.actions = {
+    attmark: function(el){
+      const at = A(), k = el.dataset.k, v = el.dataset.v;
+      if(v) at.marks[k] = v; else delete at.marks[k];
+      save(); render();
+    },
+    attoff: function(el){
+      const at = A(), k = el.dataset.k + "|*";
+      if(at.marks[k]) delete at.marks[k]; else at.marks[k] = "X";
+      save(); render();
+    },
+    attday: function(el){
+      const n = +el.dataset.n, today = startOfDay(new Date());
+      if(n === 0){ DAY = null; render(); return; }
+      const d = addDays(DAY ? fromKey(DAY) : today, n);
+      if(d > today || daysBetween(d, today) > 60) return;
+      DAY = key(d) === key(today) ? null : key(d);
+      render();
+    },
+    attedit: function(el){ openEdit(el.dataset.s); }
+  };
+
+  M.css = `
+.at-head{margin:2px 0 22px}
+.at-lead{font-family:var(--font-display);font-weight:400;font-size:clamp(24px,3.2vw,32px);line-height:1.15;letter-spacing:-.01em;margin:0}
+.at-sub{margin:6px 0 0;color:var(--ink-3);font-size:13.5px}
+.at-day{margin-bottom:22px}
+.at-nav{display:flex;gap:6px}
+.at-nav .ghost:disabled{opacity:.4;cursor:default}
+.at-list{display:flex;flex-direction:column}
+.at-row{display:grid;grid-template-columns:64px 1fr auto;align-items:center;gap:14px;padding:12px 20px;border-top:1px solid var(--line)}
+.at-row:first-child{border-top:0}
+.at-when{font-family:"JetBrains Mono",monospace;font-size:12px;color:var(--ink-3)}
+.at-what{display:flex;flex-direction:column;gap:2px;min-width:0}
+.at-what b{font-weight:600;font-size:14px}
+.at-what span{font-size:12px;color:var(--ink-3)}
+.at-row.abs .at-what b{color:var(--crit)}
+.at-row.nh .at-what b{color:var(--ink-3);text-decoration:line-through}
+.at-seg button:disabled{opacity:.4;cursor:default}
+.at-seg button[data-v="A"][aria-pressed="true"]{color:var(--crit)}
+.at-foot{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 20px;border-top:1px solid var(--line);font-size:12px;color:var(--ink-3)}
+.at-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:14px}
+.at-tile{display:flex;flex-direction:column;gap:10px;padding:18px 20px;border:1px solid var(--line);border-radius:var(--r);background:var(--surface);box-shadow:var(--shadow-sm)}
+.at-tile .ghost{align-self:flex-start;margin-top:auto}
+.at-top{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.at-name{font-weight:600;font-size:14.5px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.at-big{display:flex;align-items:baseline;gap:10px}
+.at-pct{font-family:var(--font-display);font-size:40px;line-height:1;letter-spacing:-.02em}
+.at-frac{font-family:"JetBrains Mono",monospace;font-size:12px;color:var(--ink-3)}
+.at-tile.ok .at-pct{color:var(--ok)}
+.at-tile.warn .at-pct{color:var(--warn)}
+.at-tile.crit .at-pct{color:var(--crit)}
+.at-bar{position:relative;height:6px;border-radius:99px;background:var(--surface-2);border:1px solid var(--line)}
+.at-bar i{position:absolute;inset:0 auto 0 0;width:var(--p);border-radius:99px;background:var(--ink-3)}
+.at-tile.ok .at-bar i{background:var(--ok)}
+.at-tile.warn .at-bar i{background:var(--warn)}
+.at-tile.crit .at-bar i{background:var(--crit)}
+.at-bar b{position:absolute;left:75%;top:-4px;bottom:-4px;width:2px;border-radius:2px;background:var(--ink)}
+.at-v{margin:0;font-size:13px;color:var(--ink-2);line-height:1.45}
+.at-f{margin:0;font-size:12px;color:var(--ink-3);line-height:1.45}
+.at-tile.none{border-style:dashed;box-shadow:none;background:transparent}
+.at-err{color:var(--crit)}
+@media (max-width:600px){
+  .at-row{grid-template-columns:1fr;gap:8px;padding:12px 16px}
+  .at-when{order:-1}
+  .at-seg{align-self:stretch}
+  .at-seg button{flex:1}
+}
+`;
+})();
+
+
 /* ============================ view state ============================ */
 let PANEL = "today";
 let weekAnchor = null;   // Monday of the shown week
@@ -2966,6 +3360,7 @@ function renderToday(){
       + (evAll.length>1?' <span style="opacity:.7">and '+(evAll.length-1)+' more</span>':'')
       + '<button data-go="ev">Open events</button></div>' + alert;
   }
+  alert += window.PARTS.att.alert();
 
   $("#p-today").innerHTML =
     window.PARTS.pulse.render()
@@ -3473,6 +3868,7 @@ function render(){
 
   if(PANEL === "today") renderToday();
   if(PANEL === "week")  renderWeek();
+  if(PANEL === "att")   $("#p-att").innerHTML = window.PARTS.att.render();
   if(PANEL === "progress") $("#p-progress").innerHTML = window.PARTS.progress.render();
   if(PANEL === "asn")   renderAsn();
   if(PANEL === "ev")    $("#p-ev").innerHTML = window.PARTS.events.render();
@@ -3497,7 +3893,7 @@ function tick(){
 function go(p){
   PANEL = p;
   $$(".tab").forEach(t=>t.setAttribute("aria-selected", String(t.dataset.p === p)));
-  ["today","week","progress","asn","ev","feed","setup"].forEach(x=>{ $("#p-"+x).hidden = (x !== p); });
+  ["today","week","att","progress","asn","ev","feed","setup"].forEach(x=>{ $("#p-"+x).hidden = (x !== p); });
   render();
 }
 
@@ -3551,6 +3947,9 @@ document.addEventListener("click", function(ev){
     applyTheme(); save(); toast("Theme: "+S.theme); return;
   }
   if(ev.target === $("#scrim")){ closeModal(); return; }
+  // plain "open that tab" links, e.g. the buttons inside Today's alerts
+  const goEl = ev.target.closest("[data-go]:not([data-act])");
+  if(goEl){ go(goEl.dataset.go); window.scrollTo({top:0}); return; }
 
   const el = ev.target.closest("[data-act]"); if(!el) return;
   const act = el.dataset.act;
@@ -3717,13 +4116,13 @@ document.addEventListener("input", function(ev){
   if(ev.target.id === "m-prog") $("#m-progv").textContent = ev.target.value + "%";
   if(ev.target.id === "hy-water" || ev.target.id === "hy-steps") applyHydration(ev.target);
 });
-const TAB_KEYS = ["today","week","progress","asn","ev","feed","setup"];
+const TAB_KEYS = ["today","week","att","progress","asn","ev","feed","setup"];
 document.addEventListener("keydown", function(ev){
   if(ev.key === "Escape" && !$("#scrim").hidden) closeModal();
   if(ev.key === "Enter" && ev.target.id === "tnew"){ ev.preventDefault(); addTask(); }
   if(ev.key === "Enter" && ev.target.dataset && ev.target.dataset.act === "savenote"){ ev.preventDefault(); ev.target.blur(); }
 
-  // Keyboard nav: 1–7 switch tabs, N jumps to a new task. Plain keys only —
+  // Keyboard nav: 1–8 switch tabs, N jumps to a new task. Plain keys only —
   // ⌘1–9 already belongs to Safari's own tabs — and never while typing or
   // with a modal open, so digits in a time/number field still just type.
   if(ev.metaKey || ev.ctrlKey || ev.altKey || ev.isComposing) return;
