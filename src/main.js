@@ -636,10 +636,11 @@ const IC = {
     const out = [
       {f:"study", t:"Study", s: cshort(code), on: studied},
       {f:"dsa",   t:"DSA",   s: dsaSub, on: l.dsa === true,
-       meta: sp.finished ? "" : sp.done + "/" + sp.total, sprint:true},
+       meta: sp.finished ? "" : sp.done + "/" + sp.total, sprint:true, fire: dsaStreak()},
       {f:"gym",   t:"Gym",   s: g ? (g.name + " · " + h12(g.sn) + "–" + h12(g.en)) : "Rest day",
        on: l.gym === true, rest: !g},
       {f:"read",  t:"Read",  s: "10 pages", on: l.read === true},
+      {f:"sleep", t:"Sleep", s: "In bed by " + h12(m2n(st.sleep || "23:00")), on: l.sleep === true},
       {f:"water", t:"Water", s: waterTarget + "L target", on: water >= waterTarget,
        num:true, slider:true, id:"hy-water", min:"0", max:String(Math.max(waterTarget * 2, 4)), step:"0.25", val:water,
        valLabel: (Math.round(water * 4) / 4).toString().replace(/\.0$/, "") + "L",
@@ -675,6 +676,8 @@ const IC = {
         + r.step + '" value="' + esc(String(r.val)) + '" aria-label="' + esc(r.t) + ' today"></span>';
     } else if(r.sprint){
       right = '<span class="dy-r dy-sprint">'
+        + (r.fire && r.fire.n ? '<span class="dy-fire' + (r.fire.pending ? ' pending' : '') + '" title="'
+            + r.fire.n + '-day DSA streak' + (r.fire.pending ? ' — tick today to keep it' : '') + '">🔥 ' + r.fire.n + '</span>' : '')
         + (r.meta ? '<span class="dy-count mono">' + esc(r.meta) + '</span>' : '')
         + '<a class="dy-map" href="' + esc(DSA_ROADMAP_URL) + '" target="_blank" rel="noopener noreferrer" title="Open the 91-day roadmap">Map</a>'
         + '</span>';
@@ -719,6 +722,8 @@ button.dy-tick:hover{border-color:var(--accent);color:color-mix(in srgb,var(--ac
 .dy-val{font-size:12px;color:var(--ink-2);min-width:46px;text-align:right;flex:none}
 .dy-row.num.on .dy-val{color:var(--ok);font-weight:600}
 .dy-count{font-size:11px;color:var(--ink-3)}
+.dy-fire{font-size:12px;font-weight:650;color:var(--warn);font-variant-numeric:tabular-nums}
+.dy-fire.pending{opacity:.5;filter:grayscale(.6)}
 .dy-map{font-size:11px;color:var(--accent);text-decoration:none;border:1px solid var(--line);border-radius:6px;padding:3px 8px;transition:all .13s}
 .dy-map:hover{border-color:var(--accent);background:var(--accent-tint)}
 .dy-done{display:flex;align-items:baseline;gap:6px}
@@ -755,6 +760,9 @@ button.dy-tick:hover{border-color:var(--accent);color:color-mix(in srgb,var(--ac
       } else if(f === "read"){
         l.read = !(l.read === true);
         toast(l.read ? "Reading logged" : "Reading unlogged");
+      } else if(f === "sleep"){
+        l.sleep = !(l.sleep === true);
+        toast(l.sleep ? "Sleep logged · good night" : "Sleep unlogged");
       } else if(f === "study"){
         if(!Array.isArray(l.studied)) l.studied = [];
         if(l.studied.length){ l.studied = []; toast("Study unlogged"); }
@@ -771,7 +779,8 @@ button.dy-tick:hover{border-color:var(--accent);color:color-mix(in srgb,var(--ac
           if(!sp.finished){
             S.dsaDay = sp.done + 1;
             l.dsaDay = S.dsaDay;
-            toast("Day " + sp.day.d + " done · " + sp.day.t);
+            const fs = dsaStreak().n;
+            toast("Day " + sp.day.d + " done" + (fs > 1 ? " · 🔥 " + fs + " days in a row" : " · " + sp.day.t));
           } else {
             toast("DSA logged · sprint already complete");
           }
@@ -1355,7 +1364,9 @@ button.dy-tick:hover{border-color:var(--accent);color:color-mix(in srgb,var(--ac
       : (rk.pending ? "today still pending" : "logged today");
 
     const sp = dsaNext();
-    const dsaSub = sp.finished ? "all 91 days done"
+    const ds = dsaStreak();
+    const dsaSub = ds.n > 1 ? "🔥 " + ds.n + " days in a row" + (ds.pending ? " · today pending" : "")
+      : sp.finished ? "all 91 days done"
       : (sp.day.r ? "next: revision day" : "next: " + sp.day.t);
 
     const stats = statHTML("Study streak", String(sk.n), sk.n === 1 ? "day" : "days", streakSub)
@@ -2028,6 +2039,18 @@ const DSA_PLAN = [
 const DSA_ROADMAP_URL = "https://claude.ai/code/artifact/f5c74484-10ba-4e12-a98e-8198e5044150";
 
 /* the day he should be doing next, plus whether today already logged one */
+/* consecutive days, ending today, whose log passes `has`. Today not yet
+   logged does not break a live streak — it is reported as pending. */
+function dayStreak(has){
+  const today = startOfDay(new Date());
+  const on = d => { const l = S.log && S.log[key(d)]; return !!(l && typeof l === "object" && has(l)); };
+  const pending = !on(today);
+  let n = 0;
+  for(let i = pending ? 1 : 0; i < 400 && on(addDays(today, -i)); i++) n++;
+  return {n:n, pending:pending};
+}
+const dsaStreak = () => dayStreak(l => l.dsa === true);
+
 function dsaNext(){
   const doneDays = Math.max(0, Math.min(DSA_PLAN.length, +S.dsaDay || 0));
   const idx = Math.min(doneDays, DSA_PLAN.length - 1);
@@ -3347,6 +3370,7 @@ const GMAIL_INBOX_ITEMS = [];
       untouched: untouched,
       gym: logs.filter(l => l.gym === true).length, gymN: gymPlan,
       read: logs.filter(l => l.read === true).length,
+      sleep: logs.filter(l => l.sleep === true).length,
       dsa: logs.filter(l => l.dsa === true).length, sprint: +S.dsaDay || 0,
       water: Math.round(avg(water) * 10) / 10, steps: Math.round(avg(steps)),
       missed: missed, below: below
@@ -3376,6 +3400,7 @@ const GMAIL_INBOX_ITEMS = [];
       + t("Study", s.study + "<small>/7</small>", "days", s.study >= 5)
       + t("Gym", s.gym + "<small>/" + s.gymN + "</small>", "sessions", s.gymN && s.gym >= s.gymN)
       + t("Read", s.read + "<small>/7</small>", "days", s.read >= 5)
+      + (s.sleep != null ? t("Sleep", s.sleep + "<small>/7</small>", "nights on time", s.sleep >= 5) : "")
       + t("DSA", s.dsa + "<small>/7</small>", "days &middot; sprint " + s.sprint + "/91", s.dsa >= 5)
       + t("Water", s.water ? s.water + "<small>L</small>" : "&mdash;", "daily average", s.water >= (+S.settings.waterTargetL || 3))
       + t("Steps", s.steps ? (s.steps/1000).toFixed(1) + "<small>k</small>" : "&mdash;", "daily average", s.steps >= (+S.settings.stepsTarget || 10000))
@@ -3469,7 +3494,7 @@ const GMAIL_INBOX_ITEMS = [];
   M.css = `
 .rv{margin-bottom:22px}
 .rv-b{padding:18px 20px;display:flex;flex-direction:column;gap:16px}
-.rv-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+.rv-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
 .rv-s{padding:12px 14px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--surface-2)}
 .rv-s .k{font-size:10.5px;font-weight:650;letter-spacing:.07em;text-transform:uppercase;color:var(--ink-3)}
 .rv-s .v{font-family:var(--font-display);font-size:28px;line-height:1.1;margin-top:4px}
@@ -3809,6 +3834,7 @@ function renderWeek(){
       + chip("study", studyOn, "Study")
       + chip("dsa", le.dsa===true, "DSA")
       + chip("read", le.read===true, "Read")
+      + chip("sleep", le.sleep===true, "Sleep")
       + pick
       + '</div>';
 
@@ -4214,6 +4240,8 @@ document.addEventListener("click", function(ev){
       l.gym = !(l.gym === true);
     } else if(f === "read"){
       l.read = !(l.read === true);
+    } else if(f === "sleep"){
+      l.sleep = !(l.sleep === true);
     } else if(f === "dsa"){
       /* the sprint is self-paced, so a tick has to move the counter — and an
          untick rolls back exactly the day that tick moved, never further.
