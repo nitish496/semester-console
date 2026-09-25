@@ -101,9 +101,14 @@ function scanNow() {
 
 function extractAny_(batch, key, models) {
   let last;
+  // retired (404) or busy (429/500/503): wait a moment, then try the next model
   for (const m of models) {
     try { return extract_(batch, key, m); }
-    catch (e) { last = e; if (!/HTTP 404/.test(e.message)) throw e; }
+    catch (e) {
+      last = e;
+      if (!/HTTP (404|429|500|503)/.test(e.message)) throw e;
+      if (!/HTTP 404/.test(e.message)) Utilities.sleep(2000);
+    }
   }
   throw last;
 }
