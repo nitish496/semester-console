@@ -230,7 +230,11 @@ async function startWithUser(u){
   writeLocal();
   applyTheme();
   render();
+  // a notification tap opens e.g. /#ev — land on that tab
+  const hashTab = location.hash.slice(1);
+  if(hashTab && $("#p-" + hashTab)){ go(hashTab); history.replaceState(null, "", location.pathname); }
   window.PARTS.inbox.load();
+  window.PARTS.push.boot();
   if(!started){ started = true; tick(); setInterval(tick, 30000); setInterval(window.PARTS.inbox.load, 10*60*1000); }
   if(!reached){ setSync("local","Offline · saved here"); return; }
   if(merged || lT > rT || !remote) save();
@@ -3717,6 +3721,116 @@ const GMAIL_INBOX_ITEMS = [];
 })();
 
 
+/* ==================== modules: phone reminders ==================== */
+/* ============================================================================
+   PARTS.push — turns reminders on or off for THIS device. The sending side is
+   the `reminders` edge function (supabase/functions/reminders), run every 15
+   minutes by pg_cron (supabase/reminders.sql): a morning list at your wake
+   time, an 8pm "tomorrow" list, and a ping when the Gmail scanner finds dates.
+   ============================================================================ */
+(function(){
+  const P = (window.PARTS = window.PARTS || {});
+  const M = (P.push = {});
+
+  const supported = () => "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+  const iosBrowser = () => /iPhone|iPad|iPod/.test(navigator.userAgent) && !navigator.standalone;
+  let ON = null, BUSY = false;   // null = not checked yet
+
+  async function reg(){ return navigator.serviceWorker.register("/sw.js"); }
+
+  M.boot = async function(){
+    if(!supported()) return;
+    try{
+      const r = await reg();
+      const sub = await r.pushManager.getSubscription();
+      ON = !!sub && Notification.permission === "granted";
+      if(sub && ON) save(sub).catch(()=>{});   // keeps the row fresh if it was ever lost
+    }catch(e){ ON = false; }
+    navigator.serviceWorker.addEventListener("message", ev => {
+      const t = ev.data && ev.data.go;
+      if(t && $("#p-" + t)){ go(t); window.scrollTo({top:0}); }
+    });
+    if(PANEL === "setup") render();
+  };
+
+  function b64(s){
+    const pad = "=".repeat((4 - s.length % 4) % 4);
+    const raw = atob((s + pad).replace(/-/g, "+").replace(/_/g, "/"));
+    return Uint8Array.from(raw, c => c.charCodeAt(0));
+  }
+
+  async function save(sub){
+    const j = sub.toJSON();
+    const { error } = await sb.from("push_subscriptions").upsert({
+      endpoint: j.endpoint, user_id: user.id, p256dh: j.keys.p256dh, auth: j.keys.auth,
+      tz: Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Kolkata"
+    });
+    if(error) throw error;
+  }
+
+  async function turnOn(){
+    const perm = await Notification.requestPermission();
+    if(perm !== "granted"){ toast(perm === "denied" ? "Notifications are blocked — allow them in the browser's site settings" : "Not turned on"); return; }
+    const r = await reg(); await navigator.serviceWorker.ready;
+    const { data, error } = await sb.functions.invoke("reminders", {method:"GET"});
+    if(error || !data || !data.publicKey) throw new Error("reminder service not set up yet");
+    let sub = await r.pushManager.getSubscription();
+    if(!sub) sub = await r.pushManager.subscribe({userVisibleOnly:true, applicationServerKey:b64(data.publicKey)});
+    await save(sub);
+    ON = true; toast("Reminders on for this device");
+  }
+
+  async function turnOff(){
+    const r = await reg();
+    const sub = await r.pushManager.getSubscription();
+    if(sub){
+      await sb.from("push_subscriptions").delete().eq("endpoint", sub.endpoint);
+      await sub.unsubscribe();
+    }
+    ON = false; toast("Reminders off for this device");
+  }
+
+  async function busy(fn){
+    if(BUSY) return;
+    BUSY = true; render();
+    try{ await fn(); }
+    catch(e){ toast(/not set up/.test(e.message) ? "Reminders aren't set up on the server yet" : "Couldn't do that — are you online?"); console.warn(e); }
+    finally{ BUSY = false; render(); }
+  }
+
+  M.setupCard = function(){
+    let status, ctrl = "";
+    if(!supported()) status = iosBrowser()
+      ? "On iPhone: Share → Add to Home Screen, open the app from there, then turn this on"
+      : "This browser can't show reminders";
+    else if(ON === null) status = "Checking…";
+    else if(Notification.permission === "denied") status = "Blocked — allow notifications for this site in the browser settings";
+    else if(ON){
+      status = "On for this device · today's list at your wake time, tomorrow's at 8pm";
+      ctrl = '<button class="btn" data-act="pushtest"'+(BUSY?' disabled':'')+'>Send a test</button>'
+        + '<button class="btn" data-act="pushoff"'+(BUSY?' disabled':'')+'>Turn off</button>';
+    } else {
+      status = "Off for this device";
+      ctrl = '<button class="btn pri" data-act="pushon"'+(BUSY?' disabled':'')+'>Turn on</button>';
+    }
+    return '<div class="card"><div class="card-h"><span class="card-t">Phone reminders</span></div><div class="rows">'
+      + srow("This device", ctrl, status)
+      + '</div><div class="note">Exams and deadlines from Events and Assignments, plus new dates the Gmail scanner finds. '
+      + 'Turn it on separately on each phone or laptop you want them on.</div></div>';
+  };
+
+  M.actions = {
+    pushon: () => busy(turnOn),
+    pushoff: () => busy(turnOff),
+    pushtest: () => busy(async function(){
+      const { data, error } = await sb.functions.invoke("reminders", {body:{action:"test"}});
+      if(error) throw error;
+      toast(data && data.sent ? "Test sent — check your notifications" : "No device got it — try turning it off and on");
+    })
+  };
+})();
+
+
 /* ============================ view state ============================ */
 let PANEL = "today";
 let weekAnchor = null;   // Monday of the shown week
@@ -4164,6 +4278,7 @@ function renderSetup(){
     + '</div>'
 
     + window.PARTS.inbox.setupCard()
+    + window.PARTS.push.setupCard()
     + '<div class="card"><div class="card-h"><span class="card-t">Your data</span></div><div class="rows">'
       + '<div class="row"><div class="row-l"><div class="row-k">Account</div><div class="row-s">Signed in as '+esc(user && user.email ? user.email : "")+'</div></div>'
         + '<button class="btn" data-act="signout">Sign out</button></div>'
