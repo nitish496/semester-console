@@ -1,6 +1,7 @@
 import './style.css';
 import { createClient } from '@supabase/supabase-js';
 import { SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY } from './config.js';
+import SCANNER_CODE from '../scanner/Code.gs?raw';   // shown in Setup to copy into Apps Script; public values only
 
 (function(){
 "use strict";
@@ -229,7 +230,8 @@ async function startWithUser(u){
   writeLocal();
   applyTheme();
   render();
-  if(!started){ started = true; tick(); setInterval(tick, 30000); }
+  window.PARTS.inbox.load();
+  if(!started){ started = true; tick(); setInterval(tick, 30000); setInterval(window.PARTS.inbox.load, 10*60*1000); }
   if(!reached){ setSync("local","Offline · saved here"); return; }
   if(merged || lT > rT || !remote) save();
   else setSync("saved","Synced");
@@ -287,7 +289,7 @@ sb.auth.onAuthStateChange(function(event){
   if(event === "SIGNED_OUT" && user){ user = null; location.reload(); }   // signed out in another tab
 });
 document.addEventListener("visibilitychange", function(){
-  if(document.visibilityState === "visible") refreshFromRemote();
+  if(document.visibilityState === "visible"){ refreshFromRemote(); window.PARTS.inbox.load(); }
 });
 window.addEventListener("online", refreshFromRemote);
 
@@ -3531,6 +3533,190 @@ const GMAIL_INBOX_ITEMS = [];
 })();
 
 
+/* ==================== modules: inbox (Gmail scanner) ==================== */
+/* ============================================================================
+   PARTS.inbox — suggestions the Gmail scanner (scanner/Code.gs, running in
+   your own Google account) found in your mail. Nothing lands in Events until
+   you press Add; Ignore hides it for good.
+
+   The suggestions live in their own table (inbox_items, see
+   supabase/inbox.sql), not in the synced state: the scanner can only append
+   to it, through a narrow connection key, and never sees the rest.
+   ============================================================================ */
+(function(){
+  const P = (window.PARTS = window.PARTS || {});
+  const M = (P.inbox = {});
+
+  let ITEMS = [], loaded = false, loading = false;
+  const KIND = {exam:"exam", quiz:"exam", deadline:"deadline", event:"admin", notice:"admin"};
+
+  M.load = async function(){
+    if(!user || loading) return;
+    loading = true;
+    try{
+      const { data, error } = await sb.from("inbox_items")
+        .select("id,title,kind,due,all_day,course,note,source,created_at")
+        .eq("status", "new").order("due", {ascending:true, nullsFirst:false}).limit(100);
+      if(error) throw error;
+      const before = ITEMS.map(x => x.id).join();
+      ITEMS = data || []; loaded = true;
+      if(ITEMS.map(x => x.id).join() !== before) render();
+    }catch(e){
+      // the table does not exist until supabase/inbox.sql is run — stay quiet
+      if(!/relation|does not exist|schema cache/i.test((e && e.message) || "")) console.warn("Inbox:", e && e.message);
+    }finally{ loading = false; }
+  };
+  M.count = () => ITEMS.length;
+
+  function when(x){
+    if(!x.due) return "no date found";
+    const d = new Date(x.due); if(isNaN(d.getTime())) return "no date found";
+    const dd = daysBetween(new Date(), d);
+    const day = dd === 0 ? "today" : dd === 1 ? "tomorrow" : dd === -1 ? "yesterday"
+      : DAYS3[d.getDay()] + " " + d.getDate() + " " + MONS[d.getMonth()].slice(0,3);
+    return x.all_day ? day : day + ", " + h12(d.getHours()*60 + d.getMinutes());
+  }
+
+  function itemHTML(x){
+    return '<div class="ib-row" data-id="'+esc(x.id)+'">'
+      + '<div class="ib-b"><div class="ib-t"><b>'+esc(x.title)+'</b>'
+        + '<span class="pill '+(KIND[x.kind] === "exam" ? "crit" : KIND[x.kind] === "deadline" ? "warn" : "")+'">'+esc(x.kind)+'</span></div>'
+        + '<div class="ib-s"><span class="ib-when">'+esc(when(x))+'</span>'
+          + (x.note ? ' &middot; '+esc(x.note) : '')+'</div>'
+        + (x.source ? '<div class="ib-src">'+esc(x.source)+'</div>' : '')
+      + '</div>'
+      + '<div class="ib-a">'
+        + '<button class="btn pri" data-act="ibadd" data-id="'+esc(x.id)+'">Add</button>'
+        + '<button class="btn" data-act="ibignore" data-id="'+esc(x.id)+'">Ignore</button>'
+      + '</div></div>';
+  }
+
+  /* the card; "" when empty. max = rows shown before "and N more" */
+  M.card = function(max){
+    if(!ITEMS.length) return "";
+    const shown = ITEMS.slice(0, max || 5), rest = ITEMS.length - shown.length;
+    return '<div class="card ib"><div class="card-h"><span class="card-t">Inbox &middot; from your Gmail</span>'
+      + '<span class="card-t">'+ITEMS.length+' to review</span></div>'
+      + shown.map(itemHTML).join("")
+      + (rest > 0 ? '<div class="ib-more"><button class="ghost" data-go="ev">and '+rest+' more in Events</button></div>' : '')
+      + '</div>';
+  };
+
+  let FAKE = false;   // dev-only: lets the preview exercise the UI without the table
+  if(import.meta.env.DEV) M._test = function(items){ ITEMS = items; loaded = true; FAKE = true; render(); };
+
+  async function setStatus(id, status){
+    if(FAKE) return;
+    const { error } = await sb.from("inbox_items").update({status:status}).eq("id", id);
+    if(error) throw error;
+  }
+
+  async function triage(el, status){
+    const id = el.dataset.id, x = ITEMS.find(i => i.id === id); if(!x) return;
+    $$('[data-id="'+id+'"] button').forEach(b => b.disabled = true);
+    try{ await setStatus(id, status); }
+    catch(e){ toast("Couldn't reach the inbox — try again"); $$('[data-id="'+id+'"] button').forEach(b => b.disabled = false); return; }
+    ITEMS = ITEMS.filter(i => i.id !== id);
+    if(status === "approved"){
+      let d = x.due ? new Date(x.due) : null;
+      if(d && isNaN(d.getTime())) d = null;
+      const allDay = !d || x.all_day !== false;
+      const whenISO = d ? (allDay ? new Date(d.getFullYear(), d.getMonth(), d.getDate(), 9, 0).toISOString() : d.toISOString())
+                        : new Date(new Date().setHours(9,0,0,0)).toISOString();
+      const dup = (S.events || []).some(e => e && e.title === x.title && key(new Date(e.when)) === key(new Date(whenISO)));
+      if(!dup){
+        S.events.push({id:"gm-" + x.id, title:x.title, when:whenISO, kind:KIND[x.kind] || "deadline",
+          note:[x.note, x.course].filter(Boolean).join(" · "), allDay:allDay});
+        save();
+      }
+      toast(dup ? "Already in Events" : d ? "Added to Events" : "Added for today — no date was found, set it in Events");
+    } else toast("Ignored");
+    render();
+  }
+
+  /* ---- Setup: connect the scanner ---- */
+  M.setupCard = function(){
+    const status = !loaded ? "Not connected yet, or the inbox table hasn't been created"
+      : ITEMS.length ? ITEMS.length + " suggestion" + (ITEMS.length === 1 ? "" : "s") + " waiting on Today"
+      : "Inbox ready · nothing waiting";
+    return '<div class="card"><div class="card-h"><span class="card-t">Gmail scanner</span></div><div class="rows">'
+      + srow("Status", '', status)
+      + srow("Connect", '<button class="btn" data-act="ibconnect">Set up…</button>',
+          "Runs hourly in your own Google account; you approve every suggestion")
+      + '</div></div>';
+  };
+
+  function copyBtn(id, label){ return '<button class="ghost" data-act="ibcopy" data-src="'+id+'">'+label+'</button>'; }
+
+  async function connect(){
+    let tok = FAKE ? "sc_devpreview0000" : "";
+    if(!tok) try{
+      const { data, error } = await sb.rpc("new_ingest_token");
+      if(error) throw error;
+      tok = String(data || "");
+    }catch(e){
+      toast(/function|schema cache|does not exist/i.test((e && e.message) || "")
+        ? "Run supabase/inbox.sql in Supabase first" : "Couldn't create a key — are you online?");
+      return;
+    }
+    $("#scrim").innerHTML = '<div class="modal ib-m" role="dialog" aria-modal="true" aria-label="Connect the Gmail scanner">'
+      + '<div class="modal-h"><h2>Connect Gmail</h2>'
+        + '<button class="iconbtn" data-act="closemodal" aria-label="Close">'+IC.x+'</button></div>'
+      + '<div class="modal-b">'
+        + '<ol class="ib-steps">'
+          + '<li>Open <b>script.google.com</b> &rarr; New project. Replace everything in the editor with the scanner script. '
+            + copyBtn("code", "Copy script")+'</li>'
+          + '<li>Project Settings (gear) &rarr; Script properties &rarr; add <code>CONSOLE_KEY</code> with this key. '
+            + 'It is shown only once; making a new one turns this one off.'
+            + '<div class="ib-key"><code id="ib-tok">'+esc(tok)+'</code>'+copyBtn("tok", "Copy key")+'</div></li>'
+          + '<li>Add <code>GEMINI_API_KEY</code> with your key from <b>aistudio.google.com/apikey</b>. Paste it there only &mdash; not here or in chat.</li>'
+          + '<li>Back in the editor pick <code>setup</code> &rarr; Run, and allow access. Then run <code>scanNow</code> once to test.</li>'
+        + '</ol>'
+        + '<p class="evhint">Scanned mail gets a <code>console-scanned</code> label so it is never read twice. '
+          + 'Mail text goes to Gemini to find dates; on the free tier Google may use it to improve its models.</p>'
+      + '</div>'
+      + '<div class="modal-f"><button class="btn pri" data-act="closemodal">Done</button></div></div>';
+    $("#scrim").hidden = false;
+  }
+
+  M.actions = {
+    ibadd: el => triage(el, "approved"),
+    ibignore: el => triage(el, "ignored"),
+    ibconnect: () => connect(),
+    ibcopy: async function(el){
+      const text = el.dataset.src === "code" ? SCANNER_CODE : (($("#ib-tok") || {}).textContent || "");
+      try{ await navigator.clipboard.writeText(text); toast(el.dataset.src === "code" ? "Script copied" : "Key copied"); }
+      catch(e){ toast("Copy failed — select it and copy by hand"); }
+    }
+  };
+
+  M.css = `
+.ib{margin-bottom:22px}
+.ib-row{display:flex;align-items:center;gap:16px;padding:14px 20px;border-top:1px solid var(--line)}
+.card-h + .ib-row{border-top:0}
+.ib-b{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px}
+.ib-t{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.ib-t b{font-weight:600;font-size:14px}
+.ib-s{font-size:12.5px;color:var(--ink-2)}
+.ib-when{font-weight:600;color:var(--ink)}
+.ib-src{font-size:11.5px;color:var(--ink-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ib-a{display:flex;gap:6px;flex:none}
+.ib-a .btn{padding:7px 13px}
+.ib-more{padding:10px 20px;border-top:1px solid var(--line)}
+.ib-m{width:min(560px,100%)}
+.ib-steps{margin:0;padding-left:20px;display:flex;flex-direction:column;gap:14px;font-size:13.5px;line-height:1.55}
+.ib-steps .ghost{margin-left:4px}
+.ib-steps code,.ib-m .evhint code{font-family:"JetBrains Mono",monospace;font-size:12px;background:var(--surface-2);border:1px solid var(--line);border-radius:5px;padding:1px 5px}
+.ib-key{display:flex;align-items:center;gap:8px;margin-top:8px}
+.ib-key code{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:7px 10px!important}
+@media (max-width:600px){
+  .ib-row{flex-direction:column;align-items:stretch;gap:10px;padding:14px 16px}
+  .ib-a .btn{flex:1}
+}
+`;
+})();
+
+
 /* ============================ view state ============================ */
 let PANEL = "today";
 let weekAnchor = null;   // Monday of the shown week
@@ -3640,6 +3826,7 @@ function renderToday(){
       ).join("") + '</div>'
     + '</div>'
     + alert
+    + window.PARTS.inbox.card(4)
     + '<div class="cols"><div class="stack">'
       + '<div class="card"><div class="card-h"><span class="card-t">'+DAYS[today.getDay()]+' &middot; the shape of it</span>'
         + '<span class="card-t">'+(plan.length?plan.length+' blocks':'')+'</span></div>'
@@ -3976,6 +4163,7 @@ function renderSetup(){
       + '<div class="note">Loaded from your synced data. If a slot changes next semester, restore an updated backup (an in-app editor is coming).</div>'
     + '</div>'
 
+    + window.PARTS.inbox.setupCard()
     + '<div class="card"><div class="card-h"><span class="card-t">Your data</span></div><div class="rows">'
       + '<div class="row"><div class="row-l"><div class="row-k">Account</div><div class="row-s">Signed in as '+esc(user && user.email ? user.email : "")+'</div></div>'
         + '<button class="btn" data-act="signout">Sign out</button></div>'
@@ -4132,14 +4320,15 @@ function render(){
     const d = new Date(e.when); if(isNaN(d.getTime())) return false;
     const dd = daysBetween(now, d); return d >= now - 36e5 && dd <= 2;
   }).length;
-  const eb = $("#evbadge"); eb.hidden = !evSoon; eb.textContent = evSoon;
+  const evN = evSoon + window.PARTS.inbox.count();
+  const eb = $("#evbadge"); eb.hidden = !evN; eb.textContent = evN;
 
   if(PANEL === "today") renderToday();
   if(PANEL === "week")  renderWeek();
   if(PANEL === "att")   $("#p-att").innerHTML = window.PARTS.att.render();
   if(PANEL === "progress") $("#p-progress").innerHTML = window.PARTS.progress.render() + window.PARTS.review.history();
   if(PANEL === "asn")   renderAsn();
-  if(PANEL === "ev")    $("#p-ev").innerHTML = window.PARTS.events.render();
+  if(PANEL === "ev")    $("#p-ev").innerHTML = window.PARTS.inbox.card(100) + window.PARTS.events.render();
   if(PANEL === "feed")  $("#p-feed").innerHTML = window.PARTS.feed.render();
   if(PANEL === "setup") renderSetup();
 
