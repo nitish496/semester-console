@@ -43,9 +43,10 @@ function setup() {
 
 function scanNow() {
   const props = PropertiesService.getScriptProperties();
-  const geminiKey = props.getProperty("GEMINI_API_KEY");
-  const consoleKey = props.getProperty("CONSOLE_KEY");
-  if (!geminiKey || !consoleKey) throw new Error("Add GEMINI_API_KEY and CONSOLE_KEY in Project Settings → Script Properties.");
+  const found = keys_(props.getProperties());
+  const geminiKey = found.gemini, consoleKey = found.console;
+  if (!consoleKey) throw new Error("No console key found. Add a script property CONSOLE_KEY with the sc_… key from the console.");
+  if (!geminiKey) throw new Error("No Gemini key found. Add a script property GEMINI_API_KEY with your key from aistudio.google.com/apikey.");
   const model = props.getProperty("GEMINI_MODEL") || "gemini-2.5-flash";
   const query = props.getProperty("GMAIL_QUERY") || DEFAULT_QUERY;
 
@@ -175,6 +176,19 @@ function validDue_(s) {
   const d = new Date(+m[1], +m[2] - 1, +m[3]);
   if (d.getFullYear() !== +m[1] || d.getMonth() !== +m[2] - 1 || d.getDate() !== +m[3]) return null;
   return isNaN(new Date(s).getTime()) ? m[0] : s;
+}
+
+/* Finds the two keys by their shape, so it still works if a key was pasted
+   into the name box or the names are misspelt: sc_… is the console key,
+   AIza… or AQ.… is the Gemini key. The proper names win when present. */
+function keys_(all) {
+  let gemini = String(all.GEMINI_API_KEY || "").trim(), cons = String(all.CONSOLE_KEY || "").trim();
+  Object.keys(all).forEach(k => [k, all[k]].forEach(v => {
+    v = String(v || "").trim();
+    if (!/^sc_[0-9a-f]{20,}$/.test(cons) && /^sc_[0-9a-f]{20,}$/.test(v)) cons = v;
+    if (!/^(AIza|AQ\.)/.test(gemini) && /^(AIza|AQ\.)[\w.-]{20,}$/.test(v)) gemini = v;
+  }));
+  return { gemini: gemini, console: cons };
 }
 
 function label_() {
