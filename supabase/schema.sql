@@ -30,4 +30,5 @@ create policy "update own console" on public.console_state
   with check ((select auth.uid()) = user_id);
 
 -- Signed-in users only; the anonymous role gets nothing.
+revoke all on public.console_state from public, anon, authenticated;
 grant select, insert, update on public.console_state to authenticated;
