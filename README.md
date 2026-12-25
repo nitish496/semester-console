@@ -1,24 +1,38 @@
 # Semester Console
 
-A personal study and life dashboard for one semester. It looks at the timetable, exam dates and what has been studied lately, picks one subject for the day, and lays the day out around classes, meals, gym and sleep.
+**See the semester and the next thing to do in one place.**
 
-Tabs: Today, Week, Attendance, Progress, Assignments, Events, Feed, Setup (keys `1` to `8`).
+A personal student dashboard with a timetable, coursework, a suggestions inbox, and browser push reminders.
 
-It is plain JavaScript built with Vite. Supabase handles sign-in, storage and phone reminders. Two parts are optional: a Google Apps Script that finds deadlines in Gmail, and the reminders.
+`JavaScript` · `Vite` · `Supabase` · `Progressive Web App`
 
-## Run it
+| Plan | Capture | Follow through |
+| --- | --- | --- |
+| Review the timetable and upcoming coursework. | Review suggestions from an optional Apps Script scanner. | Track work and set up push reminders. |
+
+## Run locally
 
 ```sh
 npm ci
-npm run dev       # local server
-npm run build     # static site in dist/
-npm run preview   # serve dist/
-npm test          # no network, no accounts needed
+npm run dev
 ```
 
-The tests load a TypeScript file directly, so they need a recent Node (checked on Node 26).
+Vite prints the local URL. To connect a separate backend, configure your own Supabase project and its publishable client settings in [src/config.js](src/config.js). The browser should use a publishable key. Keep service-role credentials on the server.
 
-`src/config.js` points at the owner's Supabase project, and `npm run dev` talks to that project once you sign in. To use your own, follow the next section first.
+## Setup files
+
+- [Console schema and permissions](supabase/schema.sql)
+- [Inbox and scanner connection](supabase/inbox.sql) · [Apps Script code](scanner/Code.gs)
+- [Reminder SQL](supabase/reminders.sql) · [Reminder function](supabase/functions/reminders/index.ts)
+
+The scanner and reminders need separate configuration. The dashboard's database uses row-level policies to restrict access to the signed-in owner's rows.
+
+```sh
+npm run build
+npm test
+```
+
+The tests need no network or accounts. They load a TypeScript file directly, so use a recent Node (checked on Node 26).
 
 ## Set up your own copy
 
@@ -58,15 +72,4 @@ Change the two Supabase values near the top to yours, then follow the setup step
 - An open page keeps working without a connection and syncs when it returns. The page itself is not stored offline, so it needs a connection to load. The service worker only handles reminders and caches nothing.
 - Signing out clears the console from that browser, and is refused while edits are still unsynced.
 
-## Where things are
-
-| Path | What it is |
-| --- | --- |
-| `src/main.js` | The app |
-| `src/sync.js` | Merging two copies of the console |
-| `public/sw.js` | Service worker for reminders |
-| `supabase/*.sql` | Tables, access rules and the reminder schedule |
-| `supabase/functions/reminders/` | The function that sends reminders |
-| `scanner/Code.gs` | The Gmail scanner |
-
-The Feed tab is a snapshot written into the source, not a live feed.
+[MIT license](LICENSE)

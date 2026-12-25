@@ -31,5 +31,5 @@ create policy "update own console" on public.console_state
 
 -- Signed-in users only; the anonymous role gets nothing. (Supabase grants new
 -- tables to both roles by default, so take that back first.)
-revoke all on public.console_state from anon, authenticated;
+revoke all on public.console_state from public, anon, authenticated;
 grant select, insert, update on public.console_state to authenticated;
