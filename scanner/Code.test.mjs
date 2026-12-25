@@ -43,6 +43,7 @@ test("a time without a zone is Indian time", () => {
   const dues = ["2026-12-30T14:00:00", "2026-12-30 14:00", "2026-12-30T14:00:00+05:30", "2026-12-30T08:30:00Z"];
   const { sent } = run(1, [dues.map(due => item({ due, all_day: false }))]);
   sent.forEach(x => {
+    assert.match(x.due, /(Z|\+05:30)$/);     // without one the database reads UTC
     assert.equal(new Date(x.due).toISOString(), "2026-12-30T08:30:00.000Z");
     assert.equal(x.all_day, false);
   });
