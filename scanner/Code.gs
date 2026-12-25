@@ -74,19 +74,22 @@ function scanNow() {
     try {
       items = extractAny_(batch, geminiKey, models);
     } catch (e) {
+      // these mails stay unlabelled, so they are retried
       Logger.log("Gemini failed, will retry next hour: " + e.message);
-      break;                                   // leave the rest unlabelled so they are retried
+      if (/HTTP /.test(e.message)) break;      // Gemini itself is unavailable
+      continue;                                // only this batch was a problem; don't hold up the others
     }
     const byId = {};
     batch.forEach(m => byId[m.id] = m);
     const clean = items
       .filter(x => x && byId[x.msg_id] && x.title)
+      .map(x => { x.due = validDue_(x.due); return x; })
       .map(x => ({
         msg_id: x.msg_id,
         title: String(x.title).slice(0, 160),
         kind: x.kind,
-        due: validDue_(x.due),
-        all_day: x.all_day !== false,
+        due: x.due,
+        all_day: x.all_day !== false || !x.due || x.due.length === 10,   // a bare date has no time to show
         course: String(x.course || "").toUpperCase().slice(0, 16),
         note: String(x.note || "").slice(0, 400),
         source: (byId[x.msg_id].from.replace(/<.*>/, "").trim() + " — " + byId[x.msg_id].subject).slice(0, 200)
@@ -167,7 +170,9 @@ function extract_(batch, key, model) {
   const body = JSON.parse(res.getContentText());
   const text = body.candidates && body.candidates[0] && body.candidates[0].content
     && body.candidates[0].content.parts && body.candidates[0].content.parts[0].text;
-  if (!text) return [];
+  // blocked or cut short is not the same as "nothing found"
+  if (!text) throw new Error("no answer (" + ((body.candidates && body.candidates[0] && body.candidates[0].finishReason)
+    || (body.promptFeedback && body.promptFeedback.blockReason) || "empty") + ")");
   const out = JSON.parse(text);
   return Array.isArray(out.items) ? out.items : [];
 }
@@ -184,13 +189,17 @@ function submit_(consoleKey, items) {
   return Number(res.getContentText()) || 0;
 }
 
-/* a real calendar date, or null — a bad date must never sink the whole batch */
+/* a real calendar date, or null — a bad date must never sink the whole batch.
+   A time without a zone means Indian time; the database would read it as UTC. */
 function validDue_(s) {
   s = String(s || "");
   const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(s);
   if (!m) return null;
   const d = new Date(+m[1], +m[2] - 1, +m[3]);
   if (d.getFullYear() !== +m[1] || d.getMonth() !== +m[2] - 1 || d.getDate() !== +m[3]) return null;
+  const t = /^[T ](\d{2}:\d{2})(:\d{2})?(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?$/.exec(s.slice(10));
+  if (!t) return m[0];
+  s = m[0] + "T" + t[1] + (t[2] || ":00") + (t[3] || "+05:30");
   return isNaN(new Date(s).getTime()) ? m[0] : s;
 }
 
