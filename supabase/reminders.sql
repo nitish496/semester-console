@@ -21,6 +21,7 @@ create policy "update own devices" on public.push_subscriptions
   for update to authenticated using ((select auth.uid()) = user_id) with check ((select auth.uid()) = user_id);
 create policy "remove own devices" on public.push_subscriptions
   for delete to authenticated using ((select auth.uid()) = user_id);
+revoke all on public.push_subscriptions from public, anon, authenticated;
 grant select, insert, update, delete on public.push_subscriptions to authenticated;
 
 -- what has already been sent, so nothing is sent twice
@@ -30,6 +31,7 @@ create table if not exists public.push_log (
   sent_at timestamptz not null default now(),
   primary key (user_id, rkey)
 );
+revoke all on public.push_log from public, anon, authenticated;
 alter table public.push_log enable row level security;   -- no policies: only the function touches it
 
 -- the function's own settings (push keys, the cron password). Not exposed to the API.
