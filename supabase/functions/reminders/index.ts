@@ -48,17 +48,21 @@ async function vapid() {
 
 type Sub = { endpoint: string; user_id: string; p256dh: string; auth: string; tz: string };
 
-async function send(sub: Sub, payload: Record<string, unknown>) {
+/* "gone": the device unsubscribed; its row is removed and there is nothing to retry */
+async function send(sub: Sub, payload: Record<string, unknown>): Promise<"sent" | "gone" | "failed"> {
   try {
     await webpush.sendNotification(
       { endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
       JSON.stringify(payload), { TTL: 6 * 3600 });
-    return true;
+    return "sent";
   } catch (e) {
     const code = (e as { statusCode?: number }).statusCode;
-    if (code === 404 || code === 410) await db.from("push_subscriptions").delete().eq("endpoint", sub.endpoint);
-    else console.warn("push failed", code, (e as Error).message);
-    return false;
+    if (code === 404 || code === 410) {
+      await db.from("push_subscriptions").delete().eq("endpoint", sub.endpoint);
+      return "gone";
+    }
+    console.warn("push failed", code, (e as Error).message);
+    return "failed";
   }
 }
 
@@ -71,26 +75,39 @@ async function run() {
   let sent = 0;
   const now = new Date();
   for (const [uid, devices] of byUser) {
-    const [{ data: st }, { data: inbox }, { data: log }] = await Promise.all([
-      db.from("console_state").select("state").eq("user_id", uid).maybeSingle(),
-      db.from("inbox_items").select("id,title").eq("user_id", uid).eq("status", "new")
-        .gte("created_at", new Date(now.getTime() - 48 * 3600e3).toISOString()),
-      db.from("push_log").select("rkey").eq("user_id", uid)
-        .gte("sent_at", new Date(now.getTime() - 4 * 86400e3).toISOString()),
-    ]);
-    const done = new Set((log || []).map((r: { rkey: string }) => r.rkey));
-    const todo = plan(st ? st.state : {}, now, devices[0].tz, inbox || [], done);
-
-    for (const n of todo) {
-      // claim first, so an overlapping run can never send the same reminder twice
-      const keys = Array.isArray(n.rkey) ? n.rkey : [n.rkey];
-      const { error: dup } = await db.from("push_log").insert(keys.map(k => ({ user_id: uid, rkey: k })));
-      if (dup) continue;
-      for (const d of devices) if (await send(d, n)) sent++;
-    }
+    // one person's bad data must not stop everyone else's reminders
+    try { sent += await runFor(uid, devices, now); }
+    catch (e) { console.error("reminders failed for", uid, e); }
   }
   // keep the log short
   await db.from("push_log").delete().lt("sent_at", new Date(now.getTime() - 30 * 86400e3).toISOString());
+  return sent;
+}
+
+async function runFor(uid: string, devices: Sub[], now: Date) {
+  let sent = 0;
+  const [{ data: st }, { data: inbox }, { data: log }] = await Promise.all([
+    db.from("console_state").select("state").eq("user_id", uid).maybeSingle(),
+    db.from("inbox_items").select("id,title").eq("user_id", uid).eq("status", "new")
+      .gte("created_at", new Date(now.getTime() - 48 * 3600e3).toISOString()),
+    db.from("push_log").select("rkey").eq("user_id", uid)
+      .gte("sent_at", new Date(now.getTime() - 4 * 86400e3).toISOString()),
+  ]);
+  const done = new Set((log || []).map((r: { rkey: string }) => r.rkey));
+  const todo = plan(st ? st.state : {}, now, devices[0].tz, inbox || [], done);
+
+  for (const n of todo) {
+    // claim first, so an overlapping run can never send the same reminder twice
+    const keys = Array.isArray(n.rkey) ? n.rkey : [n.rkey];
+    const { error: dup } = await db.from("push_log").insert(keys.map(k => ({ user_id: uid, rkey: k })));
+    if (dup) continue;
+    const results = [];
+    for (const d of devices) results.push(await send(d, n));
+    sent += results.filter(r => r === "sent").length;
+    // reached nobody because the push service was down: let the next run try again
+    if (results.includes("failed") && !results.includes("sent"))
+      await db.from("push_log").delete().eq("user_id", uid).in("rkey", keys);
+  }
   return sent;
 }
 
@@ -100,7 +117,7 @@ Deno.serve(async req => {
     const { cfg, pub } = await vapid();
     if (req.method === "GET") return json({ publicKey: pub });
 
-    const body = await req.json().catch(() => ({}));
+    const body = (await req.json().catch(() => null)) || {};
     if (body.action === "run") {
       if (req.headers.get("x-cron-secret") !== cfg.cron_secret) return json({ error: "no" }, 401);
       return json({ sent: await run() });
@@ -113,12 +130,12 @@ Deno.serve(async req => {
       let n = 0;
       for (const s of (subs || []) as Sub[]) if (await send(s, {
         title: "Reminders are on", body: "This is how deadlines and exams will reach you.", url: "/#today", tag: "test",
-      })) n++;
+      }) === "sent") n++;
       return json({ sent: n });
     }
     return json({ error: "unknown action" }, 400);
   } catch (e) {
     console.error(e);
-    return json({ error: (e as Error).message }, 500);
+    return json({ error: "server error" }, 500);   // details stay in the function log
   }
 });

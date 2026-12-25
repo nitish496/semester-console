@@ -38,6 +38,8 @@ create policy "triage own inbox" on public.inbox_items
   using ((select auth.uid()) = user_id)
   with check ((select auth.uid()) = user_id);
 
+-- only the status can be changed; without the revoke, Supabase's default grants
+-- would allow every column
 revoke all on public.inbox_items from public, anon, authenticated;
 grant select, update (status) on public.inbox_items to authenticated;
 
