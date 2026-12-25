@@ -40,7 +40,7 @@ create policy "triage own inbox" on public.inbox_items
 
 -- only the status can be changed; without the revoke, Supabase's default grants
 -- would allow every column
-revoke all on public.inbox_items from anon, authenticated;
+revoke all on public.inbox_items from public, anon, authenticated;
 grant select, update (status) on public.inbox_items to authenticated;
 
 -- one connection key per user; only its hash is kept
@@ -49,8 +49,8 @@ create table if not exists public.ingest_tokens (
   token_hash text not null unique,
   created_at timestamptz not null default now()
 );
+revoke all on public.ingest_tokens from public, anon, authenticated;
 alter table public.ingest_tokens enable row level security;   -- no policies: only the functions below touch it
-revoke all on public.ingest_tokens from anon, authenticated;
 
 -- signed in: make (or replace) your connection key. Returns it once.
 create or replace function public.new_ingest_token()
