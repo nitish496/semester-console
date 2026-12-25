@@ -58,6 +58,7 @@ function list(items) {
 
 export function plan(state, now, tz, inbox, sent) {
   tz = tz || "Asia/Kolkata";
+  try { local(now, tz); } catch (e) { tz = "Asia/Kolkata"; }   // not a zone this runtime knows
   sent = sent || new Set();
   const out = [], L = local(now, tz), st = (state && state.settings) || {};
   const wake = m2n(st.wake || "08:00");
