@@ -1,6 +1,7 @@
 import './style.css';
 import { createClient } from '@supabase/supabase-js';
 import { SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY } from './config.js';
+import { merge, same } from './sync.js';
 import SCANNER_CODE from '../scanner/Code.gs?raw';   // shown in Setup to copy into Apps Script; public values only
 
 (function(){
@@ -21,7 +22,7 @@ const DAYS3 = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
 const MONS  = ["January","February","March","April","May","June","July","August","September","October","November","December"];
 
 const DEFAULTS = {
-  v: 1,
+  v: 2,
   courses: [],          // {code,name,diff,exam} — comes from your synced data
   timetable: [],        // see REST_WEEK above
   gym: REST_WEEK.slice(),
@@ -72,12 +73,20 @@ function ordinal(n){ const s=["th","st","nd","rd"], v=n%100; return n+(s[(v-20)%
 
 /* ============================ state ============================ */
 const LSK = "semester-console-v1";
-let S = null, user = null, saveTimer = null, syncState = "local", pushing = false, pushAgain = false, started = false;
+let S = null, user = null, saveTimer = null, syncState = "local", syncing = null, started = false;
+
+/* The cloud copy this device last agreed on: {uid, rev, state}. rev is the
+   row's updated_at, null when there is no row yet, undefined when the cloud
+   has not been reached. It is stored next to the state, always as a pair. */
+const BSK = LSK + "-base";
+let BASE = null, baseJSON = "";
+function setBase(b){ BASE = b; baseJSON = b ? JSON.stringify(b) : ""; }
 
 function clone(o){ return JSON.parse(JSON.stringify(o)); }
 
 function migrate(raw){
   const st = Object.assign(clone(DEFAULTS), raw||{});
+  if(raw && !(raw.v >= 2)) st.v = 1;
   st.settings = Object.assign(clone(DEFAULTS.settings), (raw&&raw.settings)||{});
   st.courses = (Array.isArray(st.courses) ? st.courses : [])
     .filter(c => c && c.code)
@@ -85,9 +94,10 @@ function migrate(raw){
   st.timetable = (Array.isArray(st.timetable) ? st.timetable : [])
     .filter(x => x && typeof x.d === "number" && x.s && x.e);
   st.gym = (Array.isArray(st.gym) && st.gym.length === 7) ? st.gym.map(n => String(n || "Rest")) : REST_WEEK.slice();
-  st.tasks = Array.isArray(st.tasks)?st.tasks:[];
-  st.assignments = Array.isArray(st.assignments)?st.assignments:[];
-  st.events = Array.isArray(st.events)?st.events:[];
+  const items = a => (Array.isArray(a) ? a : []).filter(x => x && typeof x === "object");
+  st.tasks = items(st.tasks);
+  st.assignments = items(st.assignments);
+  st.events = items(st.events);
   st.log = st.log && typeof st.log==="object" ? st.log : {};
   st.dismissedSuggestionIds = Array.isArray(st.dismissedSuggestionIds) ? st.dismissedSuggestionIds : [];
   const at = st.attendance && typeof st.attendance === "object" ? st.attendance : {};
@@ -99,16 +109,23 @@ function migrate(raw){
   st.dsaDay = Math.max(0, Math.min(91, +st.dsaDay || 0));
   // one-time bump: anyone still on the old shipped default wake time (or who never had the
   // field at all) picks up the new real wake time — but a wake time he deliberately changed
-  // to something else of his own is left alone.
-  if(!raw || !raw.settings || !raw.settings.wake || raw.settings.wake === "07:30") st.settings.wake = "08:40";
+  // to something else of his own is left alone. Version 2 means the bump has happened,
+  // so 07:30 can be chosen again.
+  if(st.v < 2 && st.settings.wake === "07:30") st.settings.wake = "08:40";
+  st.v = 2;
   return st;
 }
 
-function readLocal(){
-  try{ const r = localStorage.getItem(LSK); return r ? JSON.parse(r) : null; }catch(e){ return null; }
+function readLocal(k){
+  try{ const r = localStorage.getItem(k || LSK); return r ? JSON.parse(r) : null; }catch(e){ return null; }
 }
 function writeLocal(){
-  try{ localStorage.setItem(LSK, JSON.stringify(S)); }catch(e){}
+  try{
+    if(baseJSON) localStorage.setItem(BSK, baseJSON); else localStorage.removeItem(BSK);
+    localStorage.setItem(LSK, JSON.stringify(S));
+  }catch(e){
+    try{ localStorage.removeItem(BSK); }catch(e2){}   // never leave a base that belongs to another state
+  }
 }
 
 function setSync(s, label){
@@ -131,45 +148,92 @@ function save(){
   saveTimer = setTimeout(pushRemote, 900);
 }
 
-async function pushRemote(){
-  if(!user) return;
-  if(pushing){ pushAgain = true; return; }   // one request in flight at a time
-  pushing = true;
-  try{
-    const { error } = await sb.from("console_state").upsert({
-      user_id: user.id, state: S, updated_at: new Date(S.updatedAt || Date.now()).toISOString()
-    });
-    if(error) throw error;
-    setSync("saved","Synced");
-  }catch(err){
-    console.warn("Sync failed — kept on this device, retrying:", err && err.message);
-    setSync("local","Offline · saved here");
-    clearTimeout(saveTimer);
-    saveTimer = setTimeout(pushRemote, 8000);
-  }finally{
-    pushing = false;
-    if(pushAgain){ pushAgain = false; pushRemote(); }
-  }
+const unsynced = () => !BASE || BASE.rev == null || S.updatedAt !== BASE.state.updatedAt;
+
+/* one request in flight at a time; a caller that arrives late waits for it */
+function exclusive(fn){
+  if(syncing) return syncing;
+  syncing = fn().finally(() => { syncing = null; });
+  return syncing;
 }
 
 async function pullRemote(){
-  const { data, error } = await sb.from("console_state").select("state").eq("user_id", user.id).maybeSingle();
+  const { data, error } = await sb.from("console_state").select("state,updated_at").eq("user_id", user.id).maybeSingle();
   if(error) throw error;
-  return data ? data.state : null;
+  return data;
 }
 
-/* Coming back to the tab (e.g. after using the phone): take the cloud copy if
-   it is newer. Skipped while an edit is still on its way up or a modal is
-   open, so a pull can never overwrite something you are in the middle of. */
+/* Takes in the cloud row. Edits made here since the last sync are merged into
+   it, never thrown away; without any, the cloud copy is simply used. */
+function adopt(row){
+  if(!row){ setBase({uid:user.id, rev:null, state:migrate(null)}); writeLocal(); return; }
+  const theirs = migrate(row.state), tT = theirs.updatedAt || 0, mT = S.updatedAt || 0;
+  // no base: this device last ran a version that did not keep one
+  const edited = BASE ? mT !== BASE.state.updatedAt : mT > tT;
+  if(edited){
+    const m = migrate(merge(BASE ? BASE.state : migrate(null), S, theirs, mT >= tT));
+    m.updatedAt = tT;
+    if(!same(m, theirs)) m.updatedAt = Math.max(Date.now(), tT + 1);
+    S = m;
+  } else S = clone(theirs);
+  setBase({uid:user.id, rev:row.updated_at, state:theirs});
+  writeLocal(); applyTheme(); renderSoon();
+}
+
+/* Writes only over the copy this device has seen (updated_at still equals our
+   rev). If another device got there first, take its changes in and try again. */
+async function pushOnce(){
+  for(let i = 0; i < 4; i++){
+    if(!BASE || BASE.rev === undefined) adopt(await pullRemote());
+    if(!unsynced()) return;
+    const sent = clone(S), row = { state: sent, updated_at: new Date().toISOString() };
+    const q = BASE.rev === null
+      ? sb.from("console_state").insert(Object.assign({ user_id: user.id }, row))
+      : sb.from("console_state").update(row).eq("user_id", user.id).eq("updated_at", BASE.rev);
+    const { data, error } = await q.select("updated_at");
+    if(error && error.code !== "23505") throw error;      // 23505: another device made the row first
+    if(!error && data.length){
+      setBase({uid:user.id, rev:data[0].updated_at, state:sent});
+      writeLocal();
+      return;
+    }
+    adopt(await pullRemote());
+  }
+  throw new Error("other devices kept saving");
+}
+
+function syncFailed(err){
+  console.warn("Sync failed — kept on this device, retrying:", err && err.message);
+  // the server answered, so it is not the connection
+  setSync("local", err && err.code ? "Sync error · saved here" : "Offline · saved here");
+  clearTimeout(saveTimer);
+  if(unsynced()) saveTimer = setTimeout(pushRemote, 8000);
+}
+
+async function pushRemote(){
+  if(syncing) await syncing;
+  if(!user || !unsynced()) return;
+  await exclusive(async function(){
+    try{
+      await pushOnce();
+      if(!unsynced()) setSync("saved","Synced");          // else an edit made meanwhile has its own timer
+    }catch(err){ syncFailed(err); }
+  });
+}
+
+/* Coming back to the tab (e.g. after using the phone): take in what changed in
+   the cloud. Skipped while an edit is still on its way up or a modal is open,
+   so a pull can never disturb something you are in the middle of. */
 async function refreshFromRemote(){
-  if(!user || syncState === "saving" || pushing || !$("#scrim").hidden) return;
-  try{
-    const remote = await pullRemote();
-    const rT = remote ? (remote.updatedAt || 0) : -1, lT = S.updatedAt || 0;
-    if(rT > lT){ S = migrate(remote); writeLocal(); applyTheme(); render(); setSync("saved","Synced"); }
-    else if(lT > rT){ pushRemote(); }          // edits made while offline still need to go up
-    else setSync("saved","Synced");
-  }catch(e){ setSync("local","Offline · saved here"); }
+  if(!user || syncState === "saving" || syncing || !$("#scrim").hidden) return;
+  await exclusive(async function(){
+    try{
+      const row = await pullRemote();
+      if(!row || !BASE || row.updated_at !== BASE.rev) adopt(row);
+      if(unsynced()) await pushOnce();                    // edits made while offline still need to go up
+      if(!unsynced()) setSync("saved","Synced");
+    }catch(e){ syncFailed(e); }
+  });
 }
 
 /* pulls the Gmail-derived suggestions (a hardcoded snapshot, refreshed daily by a
@@ -208,36 +272,50 @@ async function boot(){
   S = migrate(readLocal());      // the gate needs a theme before anyone signs in
   applyTheme();
   wireGate();
-  let session = null;
-  try{ session = (await sb.auth.getSession()).data.session; }catch(e){}
-  if(!session){ showGate(); return; }
+  let session = null, failed = false;
+  try{ const r = await sb.auth.getSession(); session = r.data.session; failed = !!r.error && r.error.name === "AuthRetryableFetchError"; }catch(e){ failed = true; }
+  if(!session){
+    showGate();
+    if(failed){   // still signed in, but the session could not be renewed
+      $("#gate-err").textContent = "Can’t reach the server to renew your sign-in. This page reloads when you’re back online.";
+      window.addEventListener("online", () => { if(!user) location.reload(); });
+    }
+    return;
+  }
   await startWithUser(session.user);
 }
 
-/* Newest copy wins between this device and the cloud. A first sign-in (no
-   row yet) uploads whatever is on this device, so nothing is left behind. */
+/* Brings this device and the cloud together. A first sign-in (no row yet)
+   uploads whatever is on this device, so nothing is left behind. */
 async function startWithUser(u){
   user = u;
   hideGate();
   setSync("saving","Syncing");
-  const local = readLocal();
-  let remote = null, reached = false;
-  try{ remote = await pullRemote(); reached = true; }
-  catch(e){ console.warn("Could not reach Supabase — using this device's copy:", e && e.message); }
-  const lT = local ? (local.updatedAt || 0) : -1, rT = remote ? (remote.updatedAt || 0) : -1;
-  S = migrate(rT >= lT ? remote : local);
-  const merged = mergeInboxEvents();
+  let local = readLocal(), base = readLocal(BSK);
+  if(base && base.uid !== u.id){ local = null; base = null; }   // someone else's console
+  if(base) base.state = migrate(base.state);
+  S = migrate(local);
+  // a device with nothing on it yet: whatever is added before the cloud answers is new
+  setBase(base || (local ? null : {uid:u.id, rev:undefined, state:migrate(null)}));
+  applyTheme();
+  if(local) render();       // don't wait for the network to show what is already here
+  let failed = null;
+  await exclusive(async function(){
+    try{ adopt(await pullRemote()); }
+    catch(e){ failed = e || new Error("unreachable"); }
+  });
+  if(mergeInboxEvents()) S.updatedAt = Date.now();
   writeLocal();
   applyTheme();
-  render();
+  if(local) renderSoon(); else render();
   // a notification tap opens e.g. /#ev — land on that tab
   const hashTab = location.hash.slice(1);
-  if(hashTab && $("#p-" + hashTab)){ go(hashTab); history.replaceState(null, "", location.pathname); }
+  if(TAB_KEYS.indexOf(hashTab) >= 0){ go(hashTab); history.replaceState(null, "", location.pathname); }
   window.PARTS.inbox.load();
   window.PARTS.push.boot();
   if(!started){ started = true; tick(); setInterval(tick, 30000); setInterval(window.PARTS.inbox.load, 10*60*1000); }
-  if(!reached){ setSync("local","Offline · saved here"); return; }
-  if(merged || lT > rT || !remote) save();
+  if(failed) syncFailed(failed);                          // keeps trying; this device's copy is on screen
+  else if(unsynced()) pushRemote();
   else setSync("saved","Synced");
 }
 
@@ -280,12 +358,14 @@ function wireGate(){
    machine — but never while edits are still unsynced, or they'd be lost. */
 async function doSignOut(){
   clearTimeout(saveTimer);
-  if(syncState !== "saved"){
-    await pushRemote();
-    if(syncState !== "saved"){ toast("Not signed out: some edits haven’t synced yet. Try again once you’re online."); return; }
-  }
-  await sb.auth.signOut();
-  try{ localStorage.removeItem(LSK); }catch(e){}
+  if(unsynced()) await pushRemote();
+  if(unsynced()){ toast("Not signed out: some edits haven’t synced yet. Try again once you’re online."); return; }
+  const u = user;
+  user = null;                                   // the listener below must not reload before we are done
+  const { error } = await sb.auth.signOut();
+  if(error){ user = u; toast("Not signed out: couldn’t reach the server. Try again once you’re online."); return; }
+  try{ localStorage.removeItem(LSK); localStorage.removeItem(BSK); }catch(e){}
+  await window.PARTS.push.forget();              // no more of your deadlines on this device
   location.reload();
 }
 
@@ -533,7 +613,7 @@ function focusFor(date){
     const f = ranked.find(r=>r.code===l.focus) || {code:l.focus, why:[]};
     return {code:f.code, why:["you pinned it for today"], pinned:true, ranked:ranked};
   }
-  if(!ranked.length) return {code:"", why:["add your courses in Setup"], pinned:false, ranked:ranked};
+  if(!ranked.length) return {code:"", why:[], pinned:false, ranked:ranked};
   return {code:ranked[0].code, why:ranked[0].why, pinned:false, ranked:ranked};
 }
 
@@ -772,12 +852,17 @@ button.dy-tick:hover{border-color:var(--accent);color:color-mix(in srgb,var(--ac
       } else if(f === "study"){
         if(!Array.isArray(l.studied)) l.studied = [];
         if(l.studied.length){ l.studied = []; toast("Study unlogged"); }
-        else { l.studied = [studyCode()]; toast("Studied " + cshort(l.studied[0])); }
+        else {
+          const c = studyCode();
+          if(!c){ toast("No courses loaded yet"); return; }
+          l.studied = [c]; toast("Studied " + cshort(c));
+        }
       } else if(f === "dsa"){
         if(l.dsa === true){
           l.dsa = false;
-          // roll back exactly the sprint day this tick advanced — never further
-          if(l.dsaDay){ S.dsaDay = Math.max(0, l.dsaDay - 1); delete l.dsaDay; }
+          // roll back the one sprint day this tick advanced — never further, even
+          // when later days have been ticked since
+          if(l.dsaDay){ S.dsaDay = Math.max(0, S.dsaDay - 1); delete l.dsaDay; }
           toast("DSA unlogged");
         } else {
           l.dsa = true;
@@ -1862,15 +1947,16 @@ button.dy-tick:hover{border-color:var(--accent);color:color-mix(in srgb,var(--ac
       if(isNaN(when.getTime())){ toast("That date did not parse"); return; }
 
       if(!Array.isArray(S.events)) S.events = [];
-      const rec = {
+      const rec = Object.assign({}, e, {   // keeps marks the form doesn't show, such as pin
         id: e ? e.id : uid(),
         title: title,
         when: when.toISOString(),
         kind: $("#ev-kind").value,
         note: $("#ev-note").value.trim(),
         allDay: ad
-      };
-      if(e){ const i = S.events.indexOf(e); if(i >= 0) S.events[i] = rec; else S.events.push(rec); }
+      });
+      // by id: a sync may have replaced the list while this was open
+      if(e){ const i = S.events.findIndex(x => x.id === e.id); if(i >= 0) S.events[i] = rec; else S.events.push(rec); }
       else  { S.events.push(rec); }
 
       save(); closeModal();
@@ -3188,9 +3274,9 @@ const GMAIL_INBOX_ITEMS = [];
       + '<div class="modal-b">'
         + '<div class="f2">'
           + '<div class="f"><label for="at-att">Attended</label>'
-            + '<input class="inp" type="number" min="0" inputmode="numeric" id="at-att" value="'+(b ? b.att : "")+'"></div>'
+            + '<input class="inp" type="number" min="0" inputmode="numeric" id="at-att" value="'+esc(b ? b.att : "")+'"></div>'
           + '<div class="f"><label for="at-tot">Total classes</label>'
-            + '<input class="inp" type="number" min="0" inputmode="numeric" id="at-tot" value="'+(b ? b.tot : "")+'"></div>'
+            + '<input class="inp" type="number" min="0" inputmode="numeric" id="at-tot" value="'+esc(b ? b.tot : "")+'"></div>'
         + '</div>'
         + '<div class="f"><label for="at-asof">These numbers include classes up to</label>'
           + '<input class="inp" type="date" id="at-asof" value="'+esc(b ? b.asOf : key(new Date()))+'" max="'+key(new Date())+'"></div>'
@@ -3398,7 +3484,9 @@ const GMAIL_INBOX_ITEMS = [];
     return out.sort((x,y) => x.d - y.d).slice(0, 5);
   }
 
-  function tiles(s){
+  function tiles(raw){
+    const s = {};                                 // a restored backup may hold anything
+    Object.keys(raw).forEach(k => { s[k] = raw[k] == null ? null : +raw[k] || 0; });
     const t = (k, v, sub, good) => '<div class="rv-s'+(good ? ' good' : '')+'"><div class="k">'+k+'</div>'
       + '<div class="v">'+v+'</div>'+(sub ? '<div class="s">'+sub+'</div>' : '')+'</div>';
     return '<div class="rv-grid">'
@@ -3416,10 +3504,10 @@ const GMAIL_INBOX_ITEMS = [];
 
   function notes(s, mon, live){
     const li = [];
-    if(s.asn.length) li.push('<li class="ok">Finished: '+esc(s.asn.join(", "))+'</li>');
-    if(s.untouched.length) li.push('<li class="warn">Not studied at all: '+esc(s.untouched.map(cshort).join(", "))+'</li>');
-    if(s.overdue) li.push('<li class="crit">'+s.overdue+' assignment'+(s.overdue === 1 ? " is" : "s are")+' overdue</li>');
-    if(s.below.length) li.push('<li class="crit">Below 75% attendance: '+esc(s.below.map(c => cshort(c.split(" ")[0]) + (/ lab$/.test(c) ? " lab" : "")).join(", "))+'</li>');
+    if((s.asn || []).length) li.push('<li class="ok">Finished: '+esc(s.asn.join(", "))+'</li>');
+    if((s.untouched || []).length) li.push('<li class="warn">Not studied at all: '+esc(s.untouched.map(cshort).join(", "))+'</li>');
+    if(s.overdue) li.push('<li class="crit">'+esc(s.overdue)+' assignment'+(s.overdue === 1 ? " is" : "s are")+' overdue</li>');
+    if((s.below || []).length) li.push('<li class="crit">Below 75% attendance: '+esc(s.below.map(c => cshort(c.split(" ")[0]) + (/ lab$/.test(c) ? " lab" : "")).join(", "))+'</li>');
     if(live){
       const up = ahead(mon);
       if(up.length) li.push('<li>Coming up: '+up.map(x => esc(x.t)+' <span class="rv-d">'+DAYS3[x.d.getDay()]+' '+x.d.getDate()+'</span>').join(" &middot; ")+'</li>');
@@ -3564,7 +3652,7 @@ const GMAIL_INBOX_ITEMS = [];
       if(error) throw error;
       const before = ITEMS.map(x => x.id).join();
       ITEMS = data || []; loaded = true;
-      if(ITEMS.map(x => x.id).join() !== before) render();
+      if(ITEMS.map(x => x.id).join() !== before) renderSoon();
     }catch(e){
       // the table does not exist until supabase/inbox.sql is run — stay quiet
       if(!/relation|does not exist|schema cache/i.test((e && e.message) || "")) console.warn("Inbox:", e && e.message);
@@ -3750,7 +3838,18 @@ const GMAIL_INBOX_ITEMS = [];
       const t = ev.data && ev.data.go;
       if(t && $("#p-" + t)){ go(t); window.scrollTo({top:0}); }
     });
-    if(PANEL === "setup") render();
+    if(PANEL === "setup") renderSoon();
+  };
+
+  /* after signing out: once unsubscribed, the push service reports this device
+     gone and the reminders function deletes its row */
+  M.forget = async function(){
+    if(!supported()) return;
+    try{
+      const r = await navigator.serviceWorker.getRegistration();
+      const sub = r && await r.pushManager.getSubscription();
+      if(sub) await sub.unsubscribe();
+    }catch(e){ console.warn("Reminders:", e && e.message); }
   };
 
   function b64(s){
@@ -3927,6 +4026,9 @@ function renderToday(){
   }
   alert += window.PARTS.att.alert();
 
+  // half-typed task: survives the redraw
+  const draft = ["tnew","tcourse","ttime"].map(id => [id, ($("#"+id) || {}).value]);
+
   $("#p-today").innerHTML =
     window.PARTS.review.card()
     + window.PARTS.pulse.render()
@@ -3953,6 +4055,7 @@ function renderToday(){
       + githubTeaserHTML()
       + tasksHTML(k)
     + '</div></div>';
+  draft.forEach(x => { if(x[1]) $("#"+x[0]).value = x[1]; });
 }
 
 function timelineHTML(plan, nowMin, live){
@@ -3990,6 +4093,8 @@ function nowLineHTML(n){
 }
 
 function focusHTML(f, studied, k){
+  if(!f.code) return '<div class="card"><div class="card-h"><span class="card-t">Today\'s one subject</span></div>'
+    + '<div class="empty">No courses loaded yet. Restore a backup that has them in Setup.</div></div>';
   const c = course(f.code);
   const done = studied.indexOf(f.code) >= 0;
   return '<div class="card">'
@@ -4020,7 +4125,7 @@ function tasksHTML(k){
 
   const row = t => {
     const late = t.date < k;
-    return '<li class="'+(t.done?"done":"")+'" data-id="'+t.id+'">'
+    return '<li class="'+(t.done?"done":"")+'" data-id="'+esc(t.id)+'">'
       + '<button class="tick" data-act="task" aria-label="Toggle">'+IC.check+'</button>'
       + '<div class="t-main"><div class="t-txt">'+esc(t.text)+'</div>'
       + ((t.course||t.time||late) ? '<div class="t-sub">'
@@ -4190,7 +4295,7 @@ function renderAsn(){
     if(a.est) meta.push(esc(a.est)+"h est");
     if(a.due) meta.push('<span class="mono">'+esc(fmtDue(a.due))+'</span>');
     if(a.notes) meta.push('<span title="'+esc(a.notes)+'">note</span>');
-    return '<div class="asn" data-u="'+u.k+'" data-id="'+a.id+'">'
+    return '<div class="asn" data-u="'+u.k+'" data-id="'+esc(a.id)+'">'
       + '<div class="asn-l">'
         + '<div class="asn-t">'+esc(a.title)+'</div>'
         + '<div class="asn-m">'+meta.join('<span style="opacity:.4">&middot;</span>')+'</div>'
@@ -4242,7 +4347,7 @@ function renderSetup(){
     return '<div class="row"><div class="row-l">'
       + '<div class="row-k">'+DAYS[d]+'</div>'
       + '<div class="row-s">'+ (cls.length
-          ? cls.map(c=>'<span class="mono">'+c.s+'</span> '+esc(c.c)+(c.t==="lab"?" lab":"")+' <span style="opacity:.6">'+esc(c.slot)+' &middot; '+esc(c.room)+'</span>').join(" &nbsp;·&nbsp; ")
+          ? cls.map(c=>'<span class="mono">'+esc(c.s)+'</span> '+esc(c.c)+(c.t==="lab"?" lab":"")+' <span style="opacity:.6">'+esc(c.slot)+' &middot; '+esc(c.room)+'</span>').join(" &nbsp;·&nbsp; ")
           : "No classes") + '</div>'
       + '</div><span class="pill '+(g.n==="Rest"?"":"warn")+'">'+esc(g.n)+'</span></div>';
   }).join("");
@@ -4250,7 +4355,7 @@ function renderSetup(){
   $("#p-setup").innerHTML =
     '<div class="stack">'
     + '<div class="card"><div class="card-h"><span class="card-t">Your courses</span><span class="card-t">names + weight</span></div>'
-      + '<div class="rows">'+courses+'</div>'
+      + (courses ? '<div class="rows">'+courses+'</div>' : '<div class="empty">No courses loaded yet. Restore a backup that has them below.</div>')
       + '<div class="note"><b>Name the three blanks</b> and the whole app reads in English instead of course codes. The Easy/Medium/Hard weight and the exam date both feed the focus picker &mdash; a hard subject with a CAT in nine days will outrank an easy one you studied yesterday.</div>'
     + '</div>'
 
@@ -4303,7 +4408,7 @@ function openAsnModal(id){
   const due = a && a.due ? new Date(a.due) : null;
   const dd = due ? key(due) : "";
   const dt = due ? pad(due.getHours())+":"+pad(due.getMinutes()) : "23:59";
-  const opt = (v,l,cur)=>'<option value="'+v+'"'+(cur===v?' selected':'')+'>'+l+'</option>';
+  const opt = (v,l,cur)=>'<option value="'+esc(v)+'"'+(cur===v?' selected':'')+'>'+l+'</option>';
 
   $("#scrim").innerHTML = '<div class="modal" role="dialog" aria-modal="true">'
     + '<div class="modal-h"><h2>'+(a?"Edit assignment":"New assignment")+'</h2>'
@@ -4324,15 +4429,15 @@ function openAsnModal(id){
         + '<div class="f"><label for="m-status">Status</label><select class="inp" id="m-status">'
           + opt("todo","Not started",a?a.status:"todo")+opt("doing","In progress",a?a.status:"todo")
           + opt("blocked","Blocked",a?a.status:"todo")+opt("done","Done",a?a.status:"todo")+'</select></div>'
-        + '<div class="f"><label for="m-est">Effort (hours)</label><input class="inp" type="number" id="m-est" min="0" max="60" step="0.5" value="'+(a&&a.est?a.est:"")+'" placeholder="3"></div>'
+        + '<div class="f"><label for="m-est">Effort (hours)</label><input class="inp" type="number" id="m-est" min="0" max="60" step="0.5" value="'+esc(a&&a.est?a.est:"")+'" placeholder="3"></div>'
       + '</div>'
       + '<div class="f"><label for="m-prog">Progress</label><div class="rng"><input type="range" id="m-prog" min="0" max="100" step="5" value="'+(a?(+a.prog||0):0)+'"><span class="val" id="m-progv">'+(a?(+a.prog||0):0)+'%</span></div></div>'
       + '<div class="f"><label for="m-notes">Notes</label><textarea class="inp" id="m-notes" placeholder="Rubric, submission link, what is left&hellip;" maxlength="600">'+esc(a?a.notes:"")+'</textarea></div>'
-      + (a ? '<button class="btn" data-act="split" data-id="'+a.id+'" style="align-self:flex-start">Split into work sessions</button>' : '')
+      + (a ? '<button class="btn" data-act="split" data-id="'+esc(a.id)+'" style="align-self:flex-start">Split into work sessions</button>' : '')
     + '</div>'
     + '<div class="modal-f">'
       + '<button class="btn" data-act="closemodal">Cancel</button>'
-      + '<button class="btn pri" data-act="saveasn" data-id="'+(a?a.id:"")+'">'+(a?"Save changes":"Add assignment")+'</button>'
+      + '<button class="btn pri" data-act="saveasn" data-id="'+esc(a?a.id:"")+'">'+(a?"Save changes":"Add assignment")+'</button>'
     + '</div></div>';
   $("#scrim").hidden = false;
   setTimeout(()=>{ const t=$("#m-title"); if(t) t.focus(); }, 30);
@@ -4426,8 +4531,10 @@ function restoreModal(){
 }
 
 /* ============================ render dispatcher ============================ */
+let SHOWN = "", LATE = false;   // the day on screen; whether a redraw is waiting
 function render(){
   const now = new Date();
+  SHOWN = key(now); LATE = false;
   $("#hdate").innerHTML = "<em>"+esc(DAYS[now.getDay()])+"</em>, "+esc(ordinal(now.getDate()))+" "+esc(MONS[now.getMonth()]);
   const open = openAsn().filter(a=>{const u=urgency(a,now); return u.k==="overdue"||u.k==="soon";}).length;
   const bd = $("#asnbadge"); bd.hidden = !open; bd.textContent = open;
@@ -4456,11 +4563,18 @@ function clockTick(){
   const n = new Date();
   $("#clock").textContent = pad(n.getHours())+":"+pad(n.getMinutes());
 }
+/* a redraw replaces the fields, so it must wait while one is in use */
+function typing(){
+  const a = document.activeElement;
+  return !!a && (a.tagName === "TEXTAREA" || a.tagName === "SELECT"
+    || (a.tagName === "INPUT" && (a.type !== "range" || a.matches(":active"))));
+}
+function renderSoon(){ if(typing()) LATE = true; else render(); }
 function tick(){
   clockTick();
-  const a = document.activeElement;
-  const typing = a && (a.tagName === "INPUT" || a.tagName === "TEXTAREA" || a.tagName === "SELECT");
-  if(PANEL === "today" && !typing && $("#scrim").hidden) renderToday();
+  if(typing() || !$("#scrim").hidden) return;
+  if(LATE || SHOWN !== key(new Date())) render();          // also moves on at midnight
+  else if(PANEL === "today") renderToday();
 }
 function go(p){
   PANEL = p;
@@ -4523,6 +4637,17 @@ document.addEventListener("click", function(ev){
   const goEl = ev.target.closest("[data-go]:not([data-act])");
   if(goEl){ go(goEl.dataset.go); window.scrollTo({top:0}); return; }
 
+  // setup: segmented buttons
+  const setEl = ev.target.closest("button[data-set]");
+  if(setEl){
+    if(setEl.dataset.set === "diff"){
+      const c = S.courses.find(x=>x.code===setEl.dataset.code); if(!c) return;
+      c.diff = +setEl.dataset.v;
+    }
+    if(setEl.dataset.set === "review") S.settings.review = setEl.dataset.v === "1";
+    save(); renderSetup(); return;
+  }
+
   const el = ev.target.closest("[data-act]"); if(!el) return;
   const act = el.dataset.act;
   const k = key(new Date());
@@ -4553,7 +4678,7 @@ document.addEventListener("click", function(ev){
       if(l.dsa === true){
         l.dsa = false;
         if(l.dsaDay){
-          S.dsaDay = Math.max(0, l.dsaDay - 1); delete l.dsaDay;
+          S.dsaDay = Math.max(0, S.dsaDay - 1); delete l.dsaDay;
           toast("DSA unlogged \u00b7 sprint back to " + S.dsaDay + " of " + DSA_PLAN.length);
         } else {
           toast("DSA unlogged");   // logged before the counter was wired up here
@@ -4624,13 +4749,6 @@ document.addEventListener("click", function(ev){
     return;
   }
 
-  // setup: segmented buttons
-  const set = el.dataset.set;
-  if(set === "diff"){
-    const c = S.courses.find(x=>x.code===el.dataset.code); if(c){ c.diff = +el.dataset.v; save(); renderSetup(); }
-    return;
-  }
-  if(set === "review"){ S.settings.review = el.dataset.v === "1"; save(); renderSetup(); return; }
 });
 
 document.addEventListener("change", function(ev){
@@ -4723,6 +4841,7 @@ function addTask(){
   const text = i.value.trim(); if(!text) return;
   S.tasks.push({id:uid(), text:text, course:$("#tcourse").value, date:key(new Date()),
     time:$("#ttime").value || "", done:false, ts:Date.now()});
+  i.value = $("#tcourse").value = $("#ttime").value = "";
   save(); render();
   const n = $("#tnew"); if(n) n.focus();
 }
